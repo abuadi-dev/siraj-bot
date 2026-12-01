@@ -101,10 +101,10 @@ def send(chat, text, reply_to=None, markup=None):
     return tg("sendMessage", **kw)
 
 def human_send(chat, text, mid):
-    """AI/text replies: show 'typing' and wait a fixed human-like ~3s."""
+    """AI/text replies: show 'typing' and wait a fixed human-like ~4s."""
     try: tg("sendChatAction", chat_id=chat, action="typing")
     except Exception: pass
-    d = 3.0
+    d = 4.0
     t0 = time.time()
     while True:
         left = d - (time.time() - t0)
