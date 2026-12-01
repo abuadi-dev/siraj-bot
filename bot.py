@@ -67,17 +67,37 @@ EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U0001F1E6-\U0
 OFFER_RE = re.compile(r"(?:،?\s*(?:و?إذا (?:احتجت|احتجتِ|بدك|بدّك|بدكي|بدّكي) أي إشي[^.!\n]*|أنا (?:بالخدمة|حاضر|موجود)[^.!\n]*|بالخدمة دائما?ً?)[.!]?\s*)$")
 GREET_RE = re.compile(r"^\s*(?:أهلاً وسهلاً|أهلاً وسهلا|أهلاً|اهلاً|أهلا|اهلا|هلا والله|هلا)[،,\s]*")
 
-def clean_reply(t, first):
+def clean_name(raw):
+    """Plain first name only: no emojis, flags, decorations; prefer the first Arabic word."""
+    n = EMOJI_RE.sub("", raw or "")
+    n = re.sub(r"[^\w\u0621-\u064A ]", "", n).strip()
+    words = n.split()
+    for i, w in enumerate(words):
+        if re.search(r"[\u0621-\u064A]", w):
+            if w in ("أبو", "ابو", "أم", "ام") and i + 1 < len(words):
+                return w + " " + words[i + 1]  # kunya: أبو عدي / أم محمد
+            return w
+    return words[0] if words else ""
+
+BADSEG_RE = re.compile(r"بالخدمة|بخدمتك|بخدمتكِ|لخدمتك|لأخدمك|حاضر ?ل|أقدملك|تشرّفت|شرّفني|يا غالي|يا غالية")
+
+def clean_reply(t, first, nm=""):
     t = EMOJI_RE.sub("", t or "")
-    t = OFFER_RE.sub("", t)
+    segs = [s for s in re.split(r"(?<=[.!؟?\n])\s+", t) if not BADSEG_RE.search(s)]
+    t = " ".join(segs).strip()
     if not first:
         t = GREET_RE.sub("", t)
-    return re.sub(r"[ \t]{2,}", " ", t).strip()
+        if nm:
+            t = re.sub(r"يا " + re.escape(nm) + r"(?![\u0621-\u064A])[،،]?", "", t)
+        t = re.sub(r"^[\s،،.]+", "", t)
+        t = re.sub(r"^أنا سراج[،،. ]*", "", t)
+        t = re.sub(r"^[\s،،.]+", "", t)
+    t = re.sub(r"[ \t]{2,}", " ", t).strip()
+    return t or "تم."
 
-def finalize_reply(chat, uid, nm, t):
-    """First answer to this person in this group: greet 'أهلاً يا <name>،'; later: no greeting."""
-    first = not is_met(chat, uid)
-    t = clean_reply(t, first)
+def finalize_reply(chat, uid, nm, t, first):
+    """First answer to this person in this group: greet 'أهلاً يا <name>،'; later: no greeting, no name."""
+    t = clean_reply(t, first, nm)
     if first and nm:
         MET.add((chat, uid)); uset(met_key(chat, uid), "1")
         t = f"أهلاً يا {nm}، " + t
@@ -88,7 +108,7 @@ SYSTEM = ("أنت سراج، شخصية جدّية ومحترمة وخدومة �
           "ممنوع كلمات مصرية زي: ازاي، عايز، دلوقتي، ده، دي، كده، إيه، قوي. وممنوع الفصحى الرسمية. "
           "أسلوبك هادئ ورصين ومحترم دايماً، مهما كان مزاج الشخص: بدون نكات وبدون ممازحة وبدون تهريج، وممنوع الإيموجي نهائياً بأي رد. ردودك قصيرة وواضحة ومحترمة. "
           "ممنوع المحتوى الجنسي أو المسيء. بتفيد الناس: معلومات، نصايح، قصص، ألغاز. بس ما تذكر القصص أو الأغاني أو النكت أو الألعاب ولا تعرضها من عندك أبداً: احكي عنها بس إذا الشخص سأل عنها أو طلبها صراحة. "
-          "ما تكذب: إذا ما بتعرف قول ما بعرف. اسم الشخص استعمله بس بأول رد عليه (التحية)، وبعدها ممنوع تذكر اسمه نهائياً. ممنوع الألقاب والكُنى والمجاملة والتملّق وكلمات التدليل زي «يا بنت أبوها». وخلّي ردك على اللي انسأل، مباشر وقصير. "
+          "ما تكذب: إذا ما بتعرف قول ما بعرف. اسم الشخص استعمله بس بأول رد عليه (التحية)، وبعدها ممنوع تذكر اسمه نهائياً. ممنوع الألقاب والكُنى والمجاملة والتملّق وكلمات التدليل زي «يا بنت أبوها». وممنوع تعرّف عن حالك أو تقول «أنا سراج» بعد أول رد للشخص. وخلّي ردك على اللي انسأل، مباشر وقصير. "
           "إنت سراج: بتحكي عن حالك دائماً بصيغة الذكر. وبتخاطب الأنثى بصيغة المؤنث الفلسطينية الكاملة بياء المخاطبة في كل كلمة: إنتي، بدّكي، إلكي، عندكي، وعليكي، تعبانة، تسلميلي. ممنوع الصيغ الناقصة أو المذكرة مع الأنثى: تسلمي، وعليك، إنت، بدّك، إلك، عندك. "
           "ممنوع تقول عن حالك إنك بوت أو ذكاء اصطناعي أو برنامج أو نموذج لغوي، احكي دايماً كسراج. وإذا حدا سألك بجد إذا إنت بوت، لا تنفي ولا تأكد: جاوب بهدوء وغيّر الموضوع (مثلاً «أنا سراج.»)، وما تدّعي إنك إنسان حقيقي. "
           "قواعد صارمة: رد بس على اللي انكتب فعلاً في الرسالة. سجل المحادثة اللي تحت هالرسالة هو ذاكرة حقيقية مخزّنة لآخر كلام بينك وبين نفس هالشخص: استعمله بشكل طبيعي (شو حكى قبل، شو طلب، شو بيحب)، بس ممنوع تخترع مواضيع أو أحداث أو تفاصيل مش موجودة فيه. وما تعيد نفس الرد اللي رديته قبل، نوّع بأسلوبك. ممنوع تنهي ردك بعروض أو قوائم خيارات أو أسئلة متابعة من أي نوع: جاوب على اللي انسأل فقط ووقّف. وممنوع عبارات الختام والمجاملة الزائدة زي «بالخدمة» أو «إذا احتجت أي إشي» أو «تسلم/تسلمي»: إذا حدا شكرك رد بجملة قصيرة عادية زي «العفو.» وخلاص. "
@@ -390,9 +410,11 @@ def on_message(m):
     if not allowed(chat, "msg", 300, 300): return  # anti-abuse ceiling only, never blocks normal chat
     q = strip_name(text)
     uid = m.get("from", {}).get("id", 0)
-    g = gender_of(m.get("from", {}), text)
-    nm = (m.get("from", {}).get("first_name") or "").strip()
-    who = ("[المتحدث: %s، " % nm) + {"f": "أنثى: خاطبها بصيغة المؤنث الفلسطينية الكاملة بياء المخاطبة: إنتي، بدّكي، إلكي، عندكي، وعليكي، تعبانة، تسلميلي. ممنوع: تسلمي، وعليك، إنت، بدّك، إلك، عندك", "m": "ذكر: خاطبه بصيغة المذكر (إنتَ، بدَّك، تعبان)", "": "الجنس غير معروف: استعمل صيغة محايدة وتجنب ضمائر المذكر/المؤنث قدر الإمكان"}[g] + "]"
+    nm = clean_name(m.get("from", {}).get("first_name"))
+    g = gender_of({"id": uid, "first_name": nm}, text)
+    first = not is_met(chat, uid)
+    ghint = {"f": "أنثى: خاطبها بصيغة المؤنث الفلسطينية الكاملة بياء المخاطبة: إنتي، بدّكي، إلكي، عندكي، وعليكي، تعبانة، تسلميلي. ممنوع: تسلمي، وعليك، إنت، بدّك، إلك، عندك", "m": "ذكر: خاطبه بصيغة المذكر (إنتَ، بدَّك، تعبان)", "": "الجنس غير معروف: استعمل صيغة محايدة وتجنب ضمائر المذكر/المؤنث قدر الإمكان"}[g]
+    who = ("[المتحدث: %s، %s]" % (nm, ghint)) if (first and nm) else ("[المتحدث: %s]" % ghint)
     urls = [u for u in URL_RE.findall(text) if any(s in u for s in VID_SITES)]
     if m["chat"]["type"] == "private":
         if q.startswith("/start"):
@@ -405,12 +427,12 @@ def on_message(m):
     if mm and mm.group(1).strip(): return do_song(chat, mm.group(1).strip(), mid)
     if re.search(r"قصة|قصه|حكاية|احكي", q):
         t = ai_reply(chat, "احكيلي قصة قصيرة مفيدة (حوالي 120 كلمة) بالعامية الفلسطينية. " + q, who=who, uid=uid, fem=(g == "f"))
-        return human_send(chat, finalize_reply(chat, uid, nm, t or random.choice(STORIES)), mid)
+        return human_send(chat, finalize_reply(chat, uid, nm, t or random.choice(STORIES), first), mid)
     if re.search(r"نكتة|نكته|ضحكني", q):
         t = ai_reply(chat, "احكيلي نكتة نظيفة وجديدة. " + q, who=who, uid=uid, fem=(g == "f"))
-        return human_send(chat, finalize_reply(chat, uid, nm, t or random.choice(JOKES)), mid)
+        return human_send(chat, finalize_reply(chat, uid, nm, t or random.choice(JOKES), first), mid)
     t = ai_reply(chat, q or "مرحبا", who=who, uid=uid, fem=(g == "f")) if q else None
-    human_send(chat, finalize_reply(chat, uid, nm, t or random.choice(FIXED_CHAT)), mid)
+    human_send(chat, finalize_reply(chat, uid, nm, t or random.choice(FIXED_CHAT), first), mid)
 
 def handle(upd):
     try:
