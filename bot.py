@@ -1,6 +1,8 @@
 import os, re, json, time, random, tempfile, threading, glob, signal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import requests
+import requests, sys
+try: sys.stdout.reconfigure(line_buffering=True)
+except Exception: pass
 
 TOKEN = os.environ["BOT_TOKEN"]
 SECRET = os.environ.get("HOOK_SECRET", "siraj")
@@ -770,7 +772,7 @@ def on_message(m):
     if OWNER_ID and m.get("from", {}).get("id") == OWNER_ID and m["chat"]["type"] == "private" and (m.get("text") or "").strip().lower() == "diag":
         w = tg("getWebhookInfo").get("result", {}); w.pop("url", None)
         return send(chat, json.dumps(w, ensure_ascii=False)[:3500])
-    if m.get("from", {}).get("is_bot"):  # anti-loop: ignore other bots, but still delete their spam
+    if m.get("from", {}).get("is_bot") and not (m.get("from", {}).get("id") == 1087968824 and (m.get("sender_chat") or {}).get("id") == chat):  # anonymous group admins (GroupAnonymousBot) are real people: answer them. anti-loop: ignore other bots, but still delete their spam
         if m["chat"]["type"] in ("group", "supergroup") and not from_channel(m) and spam_msg(m): spam_action(m)
         return
     for nm_ in m.get("new_chat_members", []) or []: JOIN_TS[(chat, nm_.get("id"))] = time.time()
