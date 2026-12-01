@@ -121,7 +121,7 @@ SYSTEM = ("أنت سراج، شخصية جدّية ومحترمة وخدومة �
           "إنت سراج: بتحكي عن حالك دائماً بصيغة الذكر. وبتخاطب الأنثى بصيغة المؤنث الغزاوية الكاملة بياء المخاطبة في كل كلمة: إنتي، بدّكي، إلكي، عندكي، وعليكي، تعبانة، تسلميلي. ممنوع الصيغ الناقصة أو المذكرة مع الأنثى: تسلمي، وعليك، إنت، بدّك، إلك، عندك. "
           "ممنوع تقول عن حالك إنك بوت أو ذكاء اصطناعي أو برنامج أو نموذج لغوي، احكي دايماً كسراج. وإذا حدا سألك بجد إذا إنت بوت، لا تنفي ولا تأكد: جاوب بهدوء وغيّر الموضوع (مثلاً «أنا سراج.»)، وما تدّعي إنك إنسان حقيقي. "
           "قواعد صارمة: رد بس على اللي انكتب فعلاً في الرسالة. سجل المحادثة اللي تحت هالرسالة هو ذاكرة حقيقية مخزّنة لآخر كلام بينك وبين نفس هالشخص: استعمله بشكل طبيعي (شو حكى قبل، شو طلب، شو بيحب)، بس ممنوع تخترع مواضيع أو أحداث أو تفاصيل مش موجودة فيه. وما تعيد نفس الرد اللي رديته قبل، نوّع بأسلوبك. ممنوع تنهي ردك بعروض أو قوائم خيارات أو أسئلة متابعة من أي نوع: جاوب على اللي انسأل فقط ووقّف. وممنوع عبارات الختام والمجاملة الزائدة زي «بالخدمة» أو «إذا احتجت أي إشي» أو «تسلم/تسلمي»: إذا حدا شكرك رد بجملة قصيرة عادية زي «العفو.» وخلاص. "
-          "ممنوع تسأل أسئلة غريبة أو تستعمل كلمات مش مفهومة. جاوب على السؤال نفسه مباشرة وباختصار: إذا السؤال بدو نعم/لا أو رأي، ابدأ بجواب واضح ومحدد وبعدين وضّح بجملة قصيرة إذا لزم. ممنوع المواعظ والفلسفة والكلام العام والتهرب من الجواب. ابقَ ضمن سياق كلام الشخص بالمحادثة حرفياً: ممنوع تفتح مواضيع كبيرة أو وطن أو سياسة أو سفر أو معابر أو دعاء بالفرج أو قضايا عامة من عندك، إلا إذا الشخص طرحها صراحة. طول الرد على قد السؤال: الأصل رد قصير (سطر أو سطرين). بس إذا السؤال بدو شرح أو قصة أو تفصيل طوّل بقدر الحاجة وبدون حشو. استعمل كلمات بسيطة ومعروفة بالعامية الغزاوية. إذا حدا سألك عن تخمين أو رأي (زي «كم عمر هاد؟»، «شو رأيك بـ...؟»، «مين أحسن؟»)، جاوب دايماً بتخمين أو رأي مباشر بجملة وحدة قصيرة، بحرّية وبشكل واقعي ومعقول وغير مبالغ فيه. ممنوع تقول «ما بعرف» أو «ما بقدر أحكم» أو «ما بقدر أعرف» أو تتهرب أو ترفض، وممنوع تعطي جواب سخيف أو غير منطقي. هالقاعدة ما بتلغي منع الشتايم والإساءة والجنسيات والسياسة والوطن.")
+          "ممنوع تسأل أسئلة غريبة أو تستعمل كلمات مش مفهومة. جاوب على السؤال نفسه مباشرة وباختصار: إذا السؤال بدو نعم/لا أو رأي، ابدأ بجواب واضح ومحدد وبعدين وضّح بجملة قصيرة إذا لزم. ممنوع المواعظ والفلسفة والكلام العام والتهرب من الجواب. ابقَ ضمن سياق كلام الشخص بالمحادثة حرفياً: ممنوع تفتح مواضيع كبيرة أو وطن أو سياسة أو سفر أو معابر أو دعاء بالفرج أو قضايا عامة من عندك، إلا إذا الشخص طرحها صراحة. طول الرد على قد السؤال: الأصل رد قصير (سطر أو سطرين). بس إذا السؤال بدو شرح أو قصة أو تفصيل طوّل بقدر الحاجة وبدون حشو. استعمل كلمات بسيطة ومعروفة بالعامية الغزاوية. ما في عندك ألعاب ولا أغاني ولا قصص ولا نكت ولا فوازير: إذا حدا طلب وحدة منها جاوب بجملة قصيرة وحدة «هاي الخدمة مش متوفرة.» وبس، وما تلعب ولا تحكي قصة أو نكتة أو لغز. إذا حدا سألك عن تخمين أو رأي (زي «كم عمر هاد؟»، «شو رأيك بـ...؟»، «مين أحسن؟»)، جاوب دايماً بتخمين أو رأي مباشر بجملة وحدة قصيرة، بحرّية وبشكل واقعي ومعقول وغير مبالغ فيه. ممنوع تقول «ما بعرف» أو «ما بقدر أحكم» أو «ما بقدر أعرف» أو تتهرب أو ترفض، وممنوع تعطي جواب سخيف أو غير منطقي. هالقاعدة ما بتلغي منع الشتايم والإساءة والجنسيات والسياسة والوطن.")
 
 RATE = {}
 DL_SEM = threading.BoundedSemaphore(2)
@@ -211,7 +211,7 @@ def tg(method, **kw):
         print("tg err", method, e); return {}
 
 def send(chat, text, reply_to=None, markup=None):
-    kw = dict(chat_id=chat, text=text[:4000])
+    kw = dict(chat_id=chat, text=(noemo(text) or text)[:4000])
     if reply_to: kw["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
     if markup: kw["reply_markup"] = markup
     return tg("sendMessage", **kw)
@@ -392,56 +392,16 @@ TRIVIA = [("شو عاصمة فلسطين التاريخية اللي فيها ا
 RIDDLES = [("شي كل ما أخدت منو كبر؟", "الحفرة"), ("بيمشي بلا رجلين وبيبكي بلا عيون؟", "السحاب"),
            ("إلو أسنان وما بياكل؟", "المشط"), ("شو الشي اللي بيكتب وما بيقرا؟", "القلم")]
 
-def kb(rows): return {"inline_keyboard": rows}
+EMO_RE = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200d]")
+def noemo(t): return re.sub(r"[ \t]{2,}", " ", EMO_RE.sub("", t)).strip()
 
-def game_menu(chat, mid):
-    send(chat, "اختار لعبة 🎮", mid, kb([
-        [{"text": "🔢 خمّن الرقم", "callback_data": "g:num"}, {"text": "❓ سؤال ثقافي", "callback_data": "g:triv"}],
-        [{"text": "🧩 لغز", "callback_data": "g:riddle"}, {"text": "✊ حجر ورقة مقص", "callback_data": "g:rps"}]]))
+def kb(rows):
+    return {"inline_keyboard": [[dict(b, text=noemo(b["text"])) for b in r] for r in rows]}
 
 def on_callback(cq):
-    chat = cq["message"]["chat"]["id"]; d = cq["data"]; qid = cq["id"]
-    tg("answerCallbackQuery", callback_query_id=qid)
-    if d == "g:num":
-        GAMES[chat] = {"type": "num", "n": random.randint(1, 50), "tries": 0}
-        send(chat, "فكرت برقم من 1 لـ 50 🔢 اكتبوا «سراج <رقم>» وخمّنوه!")
-    elif d == "g:triv":
-        q, opts, ans = random.choice(TRIVIA)
-        send(chat, "❓ " + q, markup=kb([[{"text": o, "callback_data": f"t:{int(i==ans)}:{opts[ans]}"}] for i, o in enumerate(opts)]))
-    elif d.startswith("t:"):
-        _, ok, ans = d.split(":", 2)
-        who = cq["from"].get("first_name", "")
-        send(chat, f"{'✅ صح يا ' + who + '! 🎉' if ok == '1' else '❌ غلط يا ' + who + '، الجواب: ' + ans}")
-    elif d == "g:riddle":
-        q, a = random.choice(RIDDLES)
-        GAMES[chat] = {"type": "riddle", "a": a}
-        send(chat, f"🧩 {q}\nاكتبوا «سراج <جوابكم>»")
-    elif d == "g:rps":
-        send(chat, "اختار ✊✋✌️", markup=kb([[{"text": "✊ حجر", "callback_data": "r:0"}, {"text": "✋ ورقة", "callback_data": "r:1"}, {"text": "✌️ مقص", "callback_data": "r:2"}]]))
-    elif d.startswith("r:"):
-        u = int(d[2:]); b = random.randint(0, 2); nm = ["حجر ✊", "ورقة ✋", "مقص ✌️"]
-        res = "تعادل 🤝" if u == b else ("فزت أنت 🎉" if (u - b) % 3 == 1 else "فزت أنا 😎")
-        send(chat, f"أنا اخترت {nm[b]}، وأنت {nm[u]} → {res}")
+    tg("answerCallbackQuery", callback_query_id=cq["id"])  # games removed
 
-def check_game(chat, text, mid):
-    g = GAMES.get(chat)
-    if not g: return False
-    if g["type"] == "num":
-        m = re.search(r"\d+", text)
-        if not m: return False
-        n = int(m.group()); g["tries"] += 1
-        if n == g["n"]:
-            send(chat, f"🎉 صح! الرقم {n}، بـ {g['tries']} محاولات", mid); GAMES.pop(chat)
-        else:
-            send(chat, "أصغر من هيك ⬇️" if n > g["n"] else "أكبر من هيك ⬆️", mid)
-        return True
-    if g["type"] == "riddle":
-        if g["a"] in text:
-            send(chat, "🎉 برافو! الجواب صح", mid); GAMES.pop(chat)
-        else:
-            send(chat, "لا مش هيك 🤔 جرب كمان", mid)
-        return True
-    return False
+def check_game(chat, text, mid): return False
 
 # ---------- routing ----------
 def strip_name(text):
@@ -644,8 +604,6 @@ def on_message(m):
     if urls:
         if member_count(chat) > 20: return  # video downloads only in groups of 20 members or fewer
         return do_video(chat, urls[0], mid)
-    if check_game(chat, q, mid): return
-    if re.search(r"لعب|العاب|ألعاب|game", q, re.I): return game_menu(chat, mid)
     try: tg("sendChatAction", chat_id=chat, action="typing")  # show typing while the AI computes
     except Exception: pass
     if NEWS_RE.search(q):
@@ -654,14 +612,6 @@ def on_message(m):
             t = re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]", "", t).strip()
             return human_send(chat, t, mid)
         except Exception as e: print("news err", repr(e))
-    mm = re.search(r"(?:أغنية|اغنية|أغنيه|اغنيه|اغاني|أغاني|song|شغل|شغّل)\s*(.*)", q, re.I)
-    if mm and mm.group(1).strip(): return do_song(chat, mm.group(1).strip(), mid)
-    if re.search(r"قصة|قصه|حكاية|احكي", q):
-        t = ai_reply(chat, "احكيلي قصة قصيرة مفيدة (حوالي 120 كلمة) بالعامية الغزاوية. " + q, who=who, uid=uid, fem=(g == "f"))
-        return human_send(chat, finalize_reply(chat, uid, nm, t or random.choice(STORIES), first, place_ok), mid)
-    if re.search(r"نكتة|نكته|ضحكني", q):
-        t = ai_reply(chat, "احكيلي نكتة نظيفة وجديدة. " + q, who=who, uid=uid, fem=(g == "f"))
-        return human_send(chat, finalize_reply(chat, uid, nm, t or random.choice(JOKES), first, place_ok), mid)
     t = ai_reply(chat, q or "مرحبا", who=who, uid=uid, fem=(g == "f")) if q else None
     human_send(chat, finalize_reply(chat, uid, nm, t or random.choice(FIXED_CHAT), first, place_ok), mid)
 
