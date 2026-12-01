@@ -656,6 +656,9 @@ def ack(chat, kind="ok"):
     a = random.choice(opts); LAST_ACK[chat] = a
     return a
 
+DEV_RE = re.compile(r"(?:مين|من|مَن|منو|ميين)\s*(?:هو\s*|هاد\s*)?(?:اللي\s*|الي\s*|الذي\s*)?(?:ب?رمج|طور|صمم|صنع|عمل|سوّ?ى|خلق|انشأ|أنشأ|ركب|كتب)(?:ك|ني|نا)|(?:مين|من|منو)\s*(?:هو\s*)?(?:مبرمج|مطور|صانع|مصمم|خالق|كبير|قائد|زعيم|رئيس|مدير|صاحب|مالك)(?:ك|ه)(?![\u0621-\u064A])|(?:مبرمجك|مطورك|صانعك|مصممك|كبيرك|قائدك|زعيمك|مين\s*ابوك|مين\s*أبوك)|who\s*(?:made|created|built|developed|programmed)\s*you|your\s*(?:developer|creator|programmer|leader)", re.I)
+DEV_REPLY = "مطوري ومبرمجي أبو عدي، وحسابه @hmoda2027."
+
 NOTICED = {}
 
 def has_link(m):
@@ -786,6 +789,7 @@ def on_message(m):
         if q.startswith("/start"):
             welcome(chat)
         return
+    if DEV_RE.search(_norm(q)) or DEV_RE.search(q): return human_send(chat, DEV_REPLY, mid)
     if urls:
         if member_count(chat) > 20: return  # video downloads only in groups of 20 members or fewer
         return do_video(chat, urls[0], mid)
