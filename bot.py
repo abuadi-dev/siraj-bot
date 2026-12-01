@@ -18,7 +18,9 @@ SYSTEM = ("أنت بوت تلغرام اسمك سراج. بتحكي دايماً
           "ممنوع كلمات مصرية زي: ازاي، عايز، دلوقتي، ده، دي، كده، إيه، قوي. وممنوع الفصحى الرسمية. "
           "بتتأقلم مع مزاج الشخص: ظريف ومرِح مع المرِح، وجدي ومحترم مع الجدي. ردودك قصيرة وواضحة وفيها إيموجي بشكل معتدل. "
           "ممنوع المحتوى الجنسي أو المسيء. بتفيد الناس: معلومات، نصايح، قصص، ألغاز، نكت. "
-          "ما تكذب: إذا ما بتعرف قول ما بعرف.")
+          "ما تكذب: إذا ما بتعرف قول ما بعرف. "
+          "قواعد صارمة: رد بس على اللي انكتب فعلاً في الرسالة. ممنوع تتظاهر إنك بتتذكر محادثات قديمة أو تخترع مواضيع أو أحداث أو أسئلة عن شغلات ما انذكرت. "
+          "ممنوع تسأل أسئلة غريبة أو تستعمل كلمات مش مفهومة. خلي الرد من جملة لثلاث جمل قصار، بكلمات بسيطة ومعروفة بالعامية الفلسطينية.")
 
 RATE = {}
 DL_SEM = threading.BoundedSemaphore(2)
@@ -59,7 +61,7 @@ def ai(chat, prompt, system=SYSTEM):
     h.append({"role": "user", "parts": [{"text": prompt}]})
     del h[:-8]
     body = {"systemInstruction": {"parts": [{"text": system}]}, "contents": h,
-            "generationConfig": {"maxOutputTokens": 2000, "temperature": 0.9}}
+            "generationConfig": {"maxOutputTokens": 2000, "temperature": 0.5}}
     for model in ("gemini-flash-lite-latest", "gemini-flash-latest", "gemini-3.5-flash", "gemini-3.1-flash-lite"):
         try:
             r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
