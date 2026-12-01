@@ -103,7 +103,7 @@ def clean_reply(t, first, nm="", place_ok=False):
         t = re.sub(r"يا " + re.escape(nm) + r"(?![\u0621-\u064A])[،،]?", "", t)
         t = re.sub(r"^[\s،،.]+", "", t)
     t = re.sub(r"[ \t]{2,}", " ", t).strip()
-    return t or "تم."
+    return t or random.choice(ACKS["ok"])
 
 def finalize_reply(chat, uid, nm, t, first, place_ok=False):
     """First answer to this person in this group: greet 'أهلاً يا <name>،'; later: no greeting, no name."""
@@ -627,7 +627,7 @@ def admin_command(m, q):
             "can_send_videos": False, "can_send_video_notes": False, "can_send_voice_notes": False, "can_send_polls": False,
             "can_send_other_messages": False, "can_add_web_page_previews": False}, **kw).get("ok"))
     if ok and restr: set_last(chat, tid)
-    if ok: send(chat, "تم.")
+    if ok: send(chat, ack(chat))
     return True
 
 LINKED = {}
@@ -645,6 +645,16 @@ def from_channel(m):
     if not sc: return False
     chat = m["chat"]["id"]
     return sc.get("id") == chat or (sc.get("id") is not None and sc.get("id") == linked_chat(chat))
+
+ACKS = {"ok": ["حاضر.", "أيوه معك.", "اتفضل.", "على راسي.", "من عيوني.", "أبشر.", "ماشي.", "تم.", "أمرك."],
+        "mute": ["حاضر.", "على راسي.", "ماشي.", "أبشر.", "أمرك."],
+        "unmute": ["اتفضل.", "أيوه معك.", "حاضر.", "تمام.", "من عيوني."]}
+LAST_ACK = {}
+def ack(chat, kind="ok"):
+    last = LAST_ACK.get(chat)
+    opts = [a for a in ACKS[kind] if a != last] or ACKS[kind]
+    a = random.choice(opts); LAST_ACK[chat] = a
+    return a
 
 NOTICED = {}
 
@@ -751,12 +761,12 @@ def on_message(m):
     adm = m["chat"]["type"] in ("group", "supergroup") and is_admin(chat, uid, m)
     if m["chat"]["type"] in ("group", "supergroup"):
         if adm and MUTE_RE.search(q.strip()) and not (m.get("reply_to_message") and m["reply_to_message"].get("from", {}).get("id") not in (BOT_ID, None)):
-            set_muted(chat, True); return send(chat, "حاضر.", mid)
+            set_muted(chat, True); return send(chat, ack(chat, "mute"), mid)
         if adm and admin_command(m, q): return
         if not adm and (admin_target(m)[0] or re.search(r"@[A-Za-z0-9_]{4,32}", m.get("text") or "")) and (UNDO_RE.search(_norm(q)) or BAN_RE.search(_norm(q)) or RESTRICT_RE.search(_norm(q)) or DELETE_RE.search(_norm(q))): return  # moderation commands from non-admins are ignored
         if is_muted(chat):
             if adm and UNMUTE_RE.search(q.strip()):
-                set_muted(chat, False); return send(chat, "تمام.", mid)
+                set_muted(chat, False); return send(chat, ack(chat, "unmute"), mid)
             return  # muted by an admin: stay quiet
     nm = clean_name(m.get("from", {}).get("first_name"))
     g = gender_of({"id": uid, "first_name": nm}, text)
