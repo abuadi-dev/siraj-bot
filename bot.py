@@ -628,6 +628,22 @@ def admin_command(m, q):
     if ok: send(chat, "تم.")
     return True
 
+LINKED = {}
+def linked_chat(chat):
+    hit = LINKED.get(chat)
+    if hit and time.time() - hit[0] < 3600: return hit[1]
+    r = tg("getChat", chat_id=chat)
+    v = (r.get("result") or {}).get("linked_chat_id") if r.get("ok") else None
+    LINKED[chat] = (time.time(), v); return v
+
+def from_channel(m):
+    """Posts from the linked channel/page, automatic forwards, or the group itself: never moderated."""
+    if m.get("is_automatic_forward"): return True
+    sc = m.get("sender_chat")
+    if not sc: return False
+    chat = m["chat"]["id"]
+    return sc.get("id") == chat or (sc.get("id") is not None and sc.get("id") == linked_chat(chat))
+
 NOTICED = {}
 
 def has_link(m):
@@ -665,6 +681,7 @@ def notice(chat, uid, text):
 def moderate(m):
     chat = m["chat"]["id"]; uid = m.get("from", {}).get("id", 0)
     t = m.get("text") or m.get("caption") or ""
+    if m["chat"]["type"] in ("group", "supergroup") and from_channel(m): return False  # linked channel posts are exempt
     if m["chat"]["type"] in ("group", "supergroup") and is_admin(chat, uid, m): return False  # admins are exempt
     if spam_msg(m) and spam_action(m): return True
     def delete():
@@ -708,7 +725,7 @@ def on_member(cmu):
 def on_message(m):
     chat = m["chat"]["id"]; mid = m["message_id"]
     if m.get("from", {}).get("is_bot"):  # anti-loop: ignore other bots, but still delete their spam
-        if m["chat"]["type"] in ("group", "supergroup") and spam_msg(m): spam_action(m)
+        if m["chat"]["type"] in ("group", "supergroup") and not from_channel(m) and spam_msg(m): spam_action(m)
         return
     for nm_ in m.get("new_chat_members", []) or []: JOIN_TS[(chat, nm_.get("id"))] = time.time()
     if OWNER_ID and m.get("from", {}).get("id") == OWNER_ID and (_st := (m.get("text") or "").strip().lower().split("@")[0].strip()) and (_st in ("/stats", "stats/") or (_st == "stats" and m["chat"]["type"] == "private")):
