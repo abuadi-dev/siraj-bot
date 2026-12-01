@@ -263,11 +263,10 @@ def on_message(m):
     if not allowed(chat, "msg", 12, 300): return
     q = strip_name(text)
     urls = [u for u in URL_RE.findall(text) if any(s in u for s in VID_SITES)]
-    if m["chat"]["type"] == "private" and (q.startswith("/start") or chat not in SEEN):
-        SEEN.add(chat)
-        if len(SEEN) > 20000: SEEN.clear()
-        welcome(chat)
-        if q.startswith("/start"): return
+    if m["chat"]["type"] == "private":
+        if q.startswith("/start"):
+            welcome(chat)
+        return
     if urls: return do_video(chat, urls[0], mid)
     if check_game(chat, q, mid): return
     if re.search(r"لعب|العاب|ألعاب|game", q, re.I): return game_menu(chat, mid)
