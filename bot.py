@@ -452,12 +452,10 @@ def addressed(m):
     return bool(rp and rp.get("from", {}).get("id") == BOT_ID)
 
 SEEN = set()
-WELCOME = ("أهلين، أنا سراج 🌟\n"
-           "ضيفني في جروبك وما تقلق، عندي كل اشي.. بزبطلك الوضع 😎\n\n"
-           "ناديني بالاسم بأي وقت: «سراج لعبة»، «سراج قصة»، «سراج أغنية <اسم>»، أو ابعت رابط فيديو من تيك توك/انستا/فيسبوك/X.")
+WELCOME = "أهلاً بك، أنا سراج. أضفني إلى مجموعتك وارفعني مشرفاً مع صلاحية حذف الرسائل، وناديني باسمي متى احتجت."
 
 def welcome(chat):
-    send(chat, WELCOME, markup=kb([[{"text": "➕ أضفني لجروبك", "url": f"https://t.me/{BOT_USERNAME}?startgroup=true"}]]))
+    send(chat, WELCOME, markup=kb([[{"text": "أضفني إلى مجموعتك", "url": f"https://t.me/{BOT_USERNAME}?startgroup=true"}]]))
 
 # ---------- gender hints (Telegram has no gender field) ----------
 GENDER = {}   # user_id -> "f" / "m" (from self-reference); in memory, resets on restart
@@ -534,7 +532,7 @@ def on_member(cmu):
 def on_message(m):
     chat = m["chat"]["id"]; mid = m["message_id"]
     if m.get("from", {}).get("is_bot"): return  # anti-loop: ignore other bots
-    if OWNER_ID and m.get("from", {}).get("id") == OWNER_ID and (m.get("text") or "").split("@")[0].strip() == "/stats":
+    if OWNER_ID and m.get("from", {}).get("id") == OWNER_ID and (_st := (m.get("text") or "").strip().lower().split("@")[0].strip()) and (_st in ("/stats", "stats/") or (_st == "stats" and m["chat"]["type"] == "private")):
         return send(chat, stats_text())
     if m["chat"]["type"] in ("group", "supergroup"):
         try: count_msg(m)
