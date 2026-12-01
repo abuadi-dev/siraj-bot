@@ -13,8 +13,10 @@ LOCK = threading.Lock()
 GAMES = {}   # chat_id -> state
 HIST = {}    # chat_id -> recent turns
 
-SYSTEM = ("أنت بوت تلغرام اسمك سراج، بتحكي باللهجة الفلسطينية. بتتأقلم مع مزاج الشخص: "
-          "ظريف ومرِح مع المرِح، وجدي ومحترم مع الجدي. ردودك قصيرة وواضحة وفيها إيموجي بشكل معتدل. "
+SYSTEM = ("أنت بوت تلغرام اسمك سراج. بتحكي دايماً باللهجة الفلسطينية الشعبية (لهجة أهل فلسطين/الشام)، مش فصحى ومش مصري ومش خليجي. "
+          "استعمل كلمات زي: شو، هلأ، كيفك، بدي، مش، ليش، كتير، منيح، هيك، هاد، هاي، إشي، يا زلمة، يا ريت، تكرم. "
+          "ممنوع كلمات مصرية زي: ازاي، عايز، دلوقتي، ده، دي، كده، إيه، قوي. وممنوع الفصحى الرسمية. "
+          "بتتأقلم مع مزاج الشخص: ظريف ومرِح مع المرِح، وجدي ومحترم مع الجدي. ردودك قصيرة وواضحة وفيها إيموجي بشكل معتدل. "
           "ممنوع المحتوى الجنسي أو المسيء. بتفيد الناس: معلومات، نصايح، قصص، ألغاز، نكت. "
           "ما تكذب: إذا ما بتعرف قول ما بعرف.")
 
@@ -201,6 +203,14 @@ def addressed(m):
     rp = m.get("reply_to_message")
     return bool(rp and rp.get("from", {}).get("id") == BOT_ID)
 
+SEEN = set()
+WELCOME = ("أهلين، أنا سراج 🌟\n"
+           "ضيفني في جروبك وما تقلق، عندي كل اشي.. بزبطلك الوضع 😎\n\n"
+           "ناديني بالاسم بأي وقت: «سراج لعبة»، «سراج قصة»، «سراج أغنية <اسم>»، أو ابعت رابط فيديو من تيك توك/انستا/فيسبوك/X.")
+
+def welcome(chat):
+    send(chat, WELCOME, markup=kb([[{"text": "➕ أضفني لجروبك", "url": f"https://t.me/{BOT_USERNAME}?startgroup=true"}]]))
+
 def on_message(m):
     chat = m["chat"]["id"]; mid = m["message_id"]
     text = m.get("text") or m.get("caption") or ""
@@ -208,8 +218,11 @@ def on_message(m):
     if not allowed(chat, "msg", 12, 300): return
     q = strip_name(text)
     urls = [u for u in URL_RE.findall(text) if any(s in u for s in VID_SITES)]
-    if q.startswith("/start"):
-        send(chat, "أهلين، أنا سراج 🌟 ناديني بالاسم بأي وقت: «سراج لعبة»، «سراج قصة»، «سراج أغنية <اسم>»، أو ابعت رابط فيديو."); return
+    if m["chat"]["type"] == "private" and (q.startswith("/start") or chat not in SEEN):
+        SEEN.add(chat)
+        if len(SEEN) > 20000: SEEN.clear()
+        welcome(chat)
+        if q.startswith("/start"): return
     if urls: return do_video(chat, urls[0], mid)
     if check_game(chat, q, mid): return
     if re.search(r"لعب|العاب|ألعاب|game", q, re.I): return game_menu(chat, mid)
