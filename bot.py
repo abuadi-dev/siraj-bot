@@ -57,17 +57,18 @@ def ai(chat, prompt, system=SYSTEM):
     h.append({"role": "user", "parts": [{"text": prompt}]})
     del h[:-8]
     body = {"systemInstruction": {"parts": [{"text": system}]}, "contents": h,
-            "generationConfig": {"maxOutputTokens": 700, "temperature": 0.9}}
-    for model in ("gemini-2.0-flash", "gemini-1.5-flash"):
+            "generationConfig": {"maxOutputTokens": 2000, "temperature": 0.9}}
+    for model in ("gemini-flash-lite-latest", "gemini-flash-latest", "gemini-3.5-flash", "gemini-3.1-flash-lite"):
         try:
             r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                              params={"key": GEMINI}, json=body, timeout=40)
+                              headers={"x-goog-api-key": GEMINI}, json=body, timeout=40)
             j = r.json()
-            t = j["candidates"][0]["content"]["parts"][0]["text"].strip()
+            t = "".join(p.get("text", "") for p in j["candidates"][0]["content"]["parts"] if not p.get("thought")).strip()
+            if not t: raise ValueError("empty")
             h.append({"role": "model", "parts": [{"text": t}]}); del h[:-8]
             return t
         except Exception as e:
-            print("gemini err", model, e, getattr(r, "text", "")[:200])
+            print("gemini err", model, repr(e), r.text[:150] if "r" in dir() else "")
     h.pop()
     return None
 
