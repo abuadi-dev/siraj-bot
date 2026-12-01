@@ -212,6 +212,9 @@ def stats_text():
             if r.get("ok") and r["result"].get("status") in ("left", "kicked"): d["active"] = False
             elif r.get("description") and "chat not found" in r["description"].lower(): d["active"] = False
         mc = tg("getChatMemberCount", chat_id=cid).get("result", "?") if d.get("active", True) else "-"
+        if d.get("active", True):
+            ci = tg("getChat", chat_id=cid).get("result", {})
+            d["link"] = ("@%s (t.me/%s)" % (ci["username"], ci["username"])) if ci.get("username") else (ci.get("invite_link") or "خاص")
         rows.append((cid, d, mc, cm.get(cid, 0)))
     act = [r for r in rows if r[1].get("active", True)]
     out = ["عدد القروبات الحالية: %d (غادر/انطرد من %d)" % (len(act), len(rows) - len(act)), ""]
@@ -221,11 +224,19 @@ def stats_text():
         if by: who = (by.get("name") or "") + ((" @" + by["username"]) if by.get("username") else "") + " (%s)" % by.get("id")
         gs = ucmd("HGETALL", f"siraj:gs:{cid}") or []
         g_ = {gs[i]: gs[i+1] for i in range(0, len(gs) - 1, 2)}
-        out.append("- %s | أعضاء: %s | رسائل: %d | أضافه: %s | آخر رسالة وصلت: %s | آخر رد: %s | آخر خطأ إرسال: %s" % (d.get("title") or cid, mc, n, who, g_.get("upd", "لا شي"), g_.get("reply", "لا شي"), g_.get("err", "لا شي")))
+        out.append("- %s | أعضاء: %s | رسائل: %d | أضافه: %s | آخر رسالة وصلت: %s | آخر رد: %s | الرابط: %s | آخر خطأ إرسال: %s" % (d.get("title") or cid, mc, n, who, g_.get("upd", "لا شي"), g_.get("reply", "لا شي"), d.get("link", "خاص"), g_.get("err", "لا شي")))
     if act:
         out += ["", "الأكثر نشاطاً: " + "، ".join("%s (%d)" % (r[1].get("title") or r[0], r[3]) for r in sorted(act, key=lambda r: -r[3])[:3])]
     out.append("ملاحظة: عدّ الرسائل يبدأ من لحظة تفعيل هذا الأمر.")
     return "\n".join(out)
+
+def send_long(chat, text):
+    parts, cur = [], ""
+    for ln in text.split("\n"):
+        if len(cur) + len(ln) + 1 > 3500 and cur: parts.append(cur); cur = ""
+        cur += ln + "\n"
+    if cur.strip(): parts.append(cur)
+    for p in parts: send(chat, p.rstrip())
 
 TLS = threading.local()
 GS_LAST = {}
@@ -791,7 +802,7 @@ def on_message(m):
         return
     for nm_ in m.get("new_chat_members", []) or []: JOIN_TS[(chat, nm_.get("id"))] = time.time()
     if OWNER_ID and m.get("from", {}).get("id") == OWNER_ID and (_st := (m.get("text") or "").strip().lower().split("@")[0].strip()) and (_st in ("/stats", "stats/") or (_st == "stats" and m["chat"]["type"] == "private")):
-        return send(chat, stats_text())
+        return send_long(chat, stats_text())
     if m["chat"]["type"] in ("group", "supergroup"):
         try: remember_all(m)
         except Exception as e: print("remember err", e)
