@@ -223,10 +223,16 @@ def stats_text():
     out.append("ملاحظة: عدّ الرسائل يبدأ من لحظة تفعيل هذا الأمر.")
     return "\n".join(out)
 
+TLS = threading.local()
 def tg(method, **kw):
     try:
+        th = getattr(TLS, "thread", None)
+        if th and method in ("sendMessage", "sendChatAction", "sendVideo", "sendAudio", "sendDocument") and "message_thread_id" not in kw:
+            kw["message_thread_id"] = th
         r = requests.post(f"{API}/{method}", json=kw, timeout=60)
-        return r.json()
+        j = r.json()
+        if not j.get("ok") and method.startswith("send"): print("tg fail", method, kw.get("chat_id"), j.get("error_code"), j.get("description"))
+        return j
     except Exception as e:
         print("tg err", method, e); return {}
 
@@ -761,6 +767,9 @@ def on_member(cmu):
 
 def on_message(m):
     chat = m["chat"]["id"]; mid = m["message_id"]
+    if OWNER_ID and m.get("from", {}).get("id") == OWNER_ID and m["chat"]["type"] == "private" and (m.get("text") or "").strip().lower() == "diag":
+        w = tg("getWebhookInfo").get("result", {}); w.pop("url", None)
+        return send(chat, json.dumps(w, ensure_ascii=False)[:3500])
     if m.get("from", {}).get("is_bot"):  # anti-loop: ignore other bots, but still delete their spam
         if m["chat"]["type"] in ("group", "supergroup") and not from_channel(m) and spam_msg(m): spam_action(m)
         return
@@ -845,6 +854,12 @@ def handle(upd):
     t = threading.current_thread()
     with LOCK: INFLIGHT.add(t)
     try:
+        try:
+            mm = upd.get("message") or upd.get("my_chat_member") or upd.get("callback_query", {}).get("message") or {}
+            cc = mm.get("chat", {})
+            print("upd", upd.get("update_id"), list(k for k in upd if k != "update_id")[0], cc.get("id"), cc.get("type"), (cc.get("title") or "")[:20], "topic" if mm.get("is_topic_message") else "")
+        except Exception: pass
+        TLS.thread = ((upd.get("message") or {}).get("message_thread_id") if (upd.get("message") or {}).get("is_topic_message") else None)
         _handle(upd)
     finally:
         with LOCK: INFLIGHT.discard(t)
