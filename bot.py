@@ -219,13 +219,23 @@ def stats_text():
         by = d.get("by")
         who = "غير معروف (قبل التتبع)"
         if by: who = (by.get("name") or "") + ((" @" + by["username"]) if by.get("username") else "") + " (%s)" % by.get("id")
-        out.append("- %s | أعضاء: %s | رسائل: %d | أضافه: %s" % (d.get("title") or cid, mc, n, who))
+        gs = ucmd("HGETALL", f"siraj:gs:{cid}") or []
+        g_ = {gs[i]: gs[i+1] for i in range(0, len(gs) - 1, 2)}
+        out.append("- %s | أعضاء: %s | رسائل: %d | أضافه: %s | آخر رسالة وصلت: %s | آخر رد: %s | آخر خطأ إرسال: %s" % (d.get("title") or cid, mc, n, who, g_.get("upd", "لا شي"), g_.get("reply", "لا شي"), g_.get("err", "لا شي")))
     if act:
         out += ["", "الأكثر نشاطاً: " + "، ".join("%s (%d)" % (r[1].get("title") or r[0], r[3]) for r in sorted(act, key=lambda r: -r[3])[:3])]
     out.append("ملاحظة: عدّ الرسائل يبدأ من لحظة تفعيل هذا الأمر.")
     return "\n".join(out)
 
 TLS = threading.local()
+GS_LAST = {}
+def gs_set(chat, field, val, throttle=0):
+    try:
+        k = (chat, field)
+        if throttle and time.time() - GS_LAST.get(k, 0) < throttle: return
+        GS_LAST[k] = time.time()
+        ucmd("HSET", f"siraj:gs:{chat}", field, val)
+    except Exception: pass
 def tg(method, **kw):
     try:
         th = getattr(TLS, "thread", None)
@@ -233,7 +243,11 @@ def tg(method, **kw):
             kw["message_thread_id"] = th
         r = requests.post(f"{API}/{method}", json=kw, timeout=60)
         j = r.json()
-        if not j.get("ok") and method.startswith("send"): print("tg fail", method, kw.get("chat_id"), j.get("error_code"), j.get("description"))
+        if not j.get("ok") and method.startswith("send"):
+            print("tg fail", method, kw.get("chat_id"), j.get("error_code"), j.get("description"))
+            threading.Thread(target=gs_set, args=(kw.get("chat_id"), "err", "%s %s %s" % (time.strftime("%m-%d %H:%M", time.gmtime()), j.get("error_code"), (j.get("description") or "")[:80])), daemon=True).start()
+        elif j.get("ok") and method == "sendMessage" and kw.get("chat_id") is not None and str(kw.get("chat_id")).startswith("-"):
+            gs_set(kw["chat_id"], "reply", time.strftime("%m-%d %H:%M", time.gmtime()), throttle=60)
         return j
     except Exception as e:
         print("tg err", method, e); return {}
@@ -862,6 +876,10 @@ def handle(upd):
             print("upd", upd.get("update_id"), list(k for k in upd if k != "update_id")[0], cc.get("id"), cc.get("type"), (cc.get("title") or "")[:20], "topic" if mm.get("is_topic_message") else "")
         except Exception: pass
         TLS.thread = ((upd.get("message") or {}).get("message_thread_id") if (upd.get("message") or {}).get("is_topic_message") else None)
+        try:
+            if cc.get("type") in ("group", "supergroup") and "message" in upd:
+                gs_set(cc["id"], "upd", time.strftime("%m-%d %H:%M", time.gmtime()), throttle=30)
+        except Exception: pass
         _handle(upd)
     finally:
         with LOCK: INFLIGHT.discard(t)
@@ -872,7 +890,7 @@ def _handle(upd):
         elif "callback_query" in upd: on_callback(upd["callback_query"])
         elif "my_chat_member" in upd: on_member(upd["my_chat_member"])
     except Exception as e:
-        print("handle err", repr(e))
+        import traceback; print("handle err", repr(e), traceback.format_exc()[-600:])
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
