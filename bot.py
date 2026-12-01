@@ -530,6 +530,30 @@ UNMUTE_RE = re.compile(r"^(?:ارجع|رجع|فك الصمت|فك السكوت|�
 ADMIN_HINT = ("المتحدث مشرف في هالمجموعة: نفّذ طلبه المعقول بأدب وبدون نقاش (رد، توضيح، تغيير الأسلوب، صياغة إعلان للمجموعة...) "
               "وجاوب بجملة قصيرة. بس بحدود القواعد: ممنوع شتائم أو إساءة أو محتوى جنسي أو إيموجي، وما تخترع حقائق، وما تحكي سياسة أو وطن إلا إذا طلب صراحة.")
 
+UN_SEEN = {}
+def remember_user(chat, u):
+    if not u or not u.get("username") or u.get("is_bot"): return
+    un = u["username"].lower(); uid = u["id"]
+    if UN_SEEN.get((chat, un)) == uid: return
+    UN_SEEN[(chat, un)] = uid
+    ucmd("HSET", f"siraj:un:{chat}", un, uid)
+
+def remember_all(m):
+    chat = m["chat"]["id"]
+    remember_user(chat, m.get("from"))
+    for u in m.get("new_chat_members", []) or []: remember_user(chat, u)
+    rp = m.get("reply_to_message")
+    if rp: remember_user(chat, rp.get("from"))
+    for e in (m.get("entities") or []):
+        if e.get("type") == "text_mention": remember_user(chat, e.get("user"))
+
+def resolve_username(chat, un):
+    un = un.lower()
+    if (chat, un) in UN_SEEN: return UN_SEEN[(chat, un)]
+    r = ucmd("HGET", f"siraj:un:{chat}", un)
+    try: return int(r) if r else None
+    except Exception: return None
+
 BAN_RE = re.compile(r"(?:^|\s)(?:احظر|احظره|احظرها|حظر|بان|اطرد|اطرده|اطردها|طرد)(?![\u0621-\u064A])")
 KICK_RE = re.compile(r"(?:^|\s)(?:اطرد|اطرده|اطردها|طرد)(?![\u0621-\u064A])")
 RESTRICT_RE = re.compile(r"(?:^|\s)(?:قيد|قيده|قيدها|اكتم|اكتمه|اكتمها|كتم|اسكته|اسكتها|اسكت)(?![\u0621-\u064A])")
@@ -539,6 +563,11 @@ def admin_target(m):
     if rp and rp.get("from"): return rp["from"]["id"], rp
     for e in (m.get("entities") or []):
         if e.get("type") == "text_mention" and e.get("user"): return e["user"]["id"], None
+    t = m.get("text") or m.get("caption") or ""
+    for un in re.findall(r"@([A-Za-z0-9_]{4,32})", t):
+        if un.lower() == (BOT_USERNAME or "").lower(): continue
+        uid = resolve_username(m["chat"]["id"], un)
+        if uid: return uid, None
     return None, None
 
 def admin_command(m, q):
@@ -547,7 +576,9 @@ def admin_command(m, q):
     ban, restr, dele = BAN_RE.search(n), RESTRICT_RE.search(n), DELETE_RE.search(n)
     if not (ban or restr or dele): return False
     tid, rp = admin_target(m)
-    if not tid: return False
+    if not tid:
+        # command with an @handle we have never seen: do nothing, say nothing
+        return bool(re.search(r"@(?!%s\b)[A-Za-z0-9_]{4,32}" % re.escape(BOT_USERNAME or "x"), m.get("text") or "", re.I))
     if tid == BOT_ID or is_admin(chat, tid): return True  # never act against admins, creator or himself
     ok = False
     if dele and not ban and not restr:
@@ -655,6 +686,8 @@ def on_message(m):
     if OWNER_ID and m.get("from", {}).get("id") == OWNER_ID and (_st := (m.get("text") or "").strip().lower().split("@")[0].strip()) and (_st in ("/stats", "stats/") or (_st == "stats" and m["chat"]["type"] == "private")):
         return send(chat, stats_text())
     if m["chat"]["type"] in ("group", "supergroup"):
+        try: remember_all(m)
+        except Exception as e: print("remember err", e)
         try: count_msg(m)
         except Exception as e: print("count err", e)
     if m["chat"]["type"] in ("group", "supergroup"):
