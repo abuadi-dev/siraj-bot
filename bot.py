@@ -240,7 +240,7 @@ def upload(method, field, chat, path, reply_to=None, **extra):
     return r.json()
 
 # ---------- AI ----------
-def ai(chat, prompt, system=SYSTEM, who=None, uid=0):
+def ai(chat, prompt, system=SYSTEM, who=None, uid=0, strong=False):
     if not GEMINI: return None
     if who: prompt = who + "\n" + prompt
     h = load_hist(chat, uid)
@@ -248,7 +248,8 @@ def ai(chat, prompt, system=SYSTEM, who=None, uid=0):
     del h[:-20]
     body = {"systemInstruction": {"parts": [{"text": system}]}, "contents": h,
             "generationConfig": {"maxOutputTokens": 2000, "temperature": 0.5}}
-    for model in ("gemini-flash-lite-latest", "gemini-flash-latest", "gemini-3.5-flash", "gemini-3.1-flash-lite"):
+    models = ("gemini-flash-latest", "gemini-flash-lite-latest", "gemini-3.5-flash", "gemini-3.1-flash-lite") if strong else ("gemini-flash-lite-latest", "gemini-flash-latest", "gemini-3.5-flash", "gemini-3.1-flash-lite")
+    for model in models:
         try:
             r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                               headers={"x-goog-api-key": GEMINI}, json=body, timeout=20)
@@ -321,8 +322,8 @@ FEM_SYS = ("\nتنبيه صارم: المتحدثة أنثى. كل الرد بص
 
 REFUSE_RE = re.compile(r"ما\s*(?:بعرف|بعرفش|عندي\s*(?:معلومات|فكرة|علم)|اعرف|أعرف|بقدر\s*(?:أعرف|اعرف|أحكم|احكم|أخمن|اخمن|أخمّن|أعطيك|أحدد|اجزم|أجزم)|فيني\s*(?:أعرف|احكم|أحكم|أخمن))|لا\s*(?:أعرف|اعرف|أدري|ادري)|مش\s*(?:عارف|عارفة|متأكد|متأكدة)|ما\s*لقيت\s*معلومات|غير\s*(?:قادر|متأكد)")
 GUESS_SYS = "\nتنبيه صارم: ممنوع تماماً أي عبارة رفض أو عدم معرفة أو عدم قدرة على التخمين (زي: ما بعرف، ما بقدر أعرف، ما عندي معلومات، مش متأكد). أعطِ تخميناً أو رأياً مباشراً ومحدداً وواقعياً ومعقولاً بجملة وحدة قصيرة، مثلاً: «بقدّر عمره حوالي 25.» أو «برأيي هو منيح.»."
-def ai_reply(chat, prompt, who=None, uid=0, fem=False):
-    t = ai(chat, prompt, who=who, uid=uid)
+def ai_reply(chat, prompt, who=None, uid=0, fem=False, strong=False):
+    t = ai(chat, prompt, who=who, uid=uid, strong=strong)
     if t and REFUSE_RE.search(t):
         t2 = ai(chat, prompt, system=SYSTEM + GUESS_SYS + (FEM_SYS if fem else ""), who=who, uid=uid)
         if t2 and not REFUSE_RE.search(t2): t = t2
@@ -431,32 +432,38 @@ M_NAMES = set("""محمد احمد أحمد محمود مصطفى علي عمر 
 T_F = set("mariam maryam sara sarah salma layla leila laila nour noor nora huda rana reem rima dana dania lina lana jana joud ayah aya asma amal iman israa shahd samar sana tala farah hala hiba hind yasmin yara rawan rola rasha dina diana lama lean leen malak mai mays nadine rahaf razan raghad rahma zainab zeina fatima fatma esraa ola alaa duaa dua".split())
 T_M = set("mohamed mohammed mohammad muhammad ahmad ahmed mahmoud mustafa mostafa ali omar khaled yousef youssef yusuf ibrahim ismail abdullah abdallah hassan hussein sami said tariq tarek adel amer osama anas ayman bilal hamza hani hisham waleed walid yasser yazan ziad zaid rami raed fadi firas fahd faisal karim majed mazen marwan moaz mansour nader nasser nabil hadi hamzeh jihad khalil nizar saleh salah omar".split())
 F_SELF = re.compile(r"(?:انا|أنا|انا\s)?\s*(?:تعبانة|زهقانة|مبسوطة|زعلانة|جوعانة|نعسانة|مشغولة|فرحانة|خايفة|مريضة|عصبية|حزينة|بنت|أنثى|انثى|اختك|أختك)")
-M_SELF = re.compile(r"(?:انا|أنا)\s+(?:تعبان|زهقان|مبسوط|زعلان|جوعان|نعسان|مشغول|فرحان|خايف|مريض|عصبي|حزين|ولد|شب|شاب|أخوك|اخوك)")
+M_SELF = re.compile(r"(?:انا|أنا)\s+(?:تعبان|زهقان|مبسوط|زعلان|جوعان|نعسان|مشغول|فرحان|خايف|مريض|عصبي|حزين|ولد|شب|شاب|أخوك|اخوك)" + r"(?![\u0621-\u064A])")
+F_NAMES -= {"نور", "جود", "ملك", "عهد", "وعد"}   # unisex names: not strong evidence
+T_F -= {"nour", "noor", "joud", "malak"}
+M_STATE = re.compile(r"(?:^|\s)(?:انا|أنا|انا)\s+(?:ولد|شب|شاب|رجال|رجل|زلمه|زلمة|ذكر|اخوك|أخوك|صبي)(?![\u0621-\u064A])|مش\s+(?:بنت|انثي|مره|امراه|حرمه)(?![\u0621-\u064A])|لست\s+(?:بنت|انثي)|(?:انا|أنا)\s+(?:مش|مو)\s+(?:بنت|انثي)")
+F_STATE = re.compile(r"(?:^|\s)(?:انا|أنا|انا)\s+(?:بنت|انثي|امراه|مره|حرمه|اختك|أختك)(?![\u0621-\u064A])")
+
 def gender_of(user, text):
     uid = user.get("id")
-    fn = _norm((user.get("first_name") or "").strip())
-    if re.match(r"^(?:ابو|ابي|abu|abo)\s", fn): GENDER[uid] = "m"; return "m"   # kunya أبو = male, overrides any cache
-    if uid in GENDER: return GENDER[uid]  # cached: no network call per message
     t = _norm(text or "")
+    fn = _norm((user.get("first_name") or "").strip())
+    # 1) the person states their own gender: overrides everything, stored for a year
+    st = "m" if M_STATE.search(t) or M_SELF.search(t) else ("f" if F_STATE.search(t) or (F_SELF.search(t) and re.search(r"(?:انا|أنا)\s", t)) else "")
+    if st:
+        GENDER[uid] = st; uset(f"siraj:g:{uid}", st, ex=365 * 24 * 3600)
+        return st
+    if uid in GENDER: return GENDER[uid]
+    r = uget(f"siraj:g:{uid}")
+    if r in ("f", "m"):
+        GENDER[uid] = r; return r
     g = ""
     if re.match(r"^(?:ابو|ابي|abu|abo)\s", fn): g = "m"   # kunya أبو = male
     elif re.match(r"^(?:ام|umm|um)\s", fn): g = "f"           # kunya أم = female
-    elif F_SELF.search(t) and re.search(r"(?:انا|أنا|انا)\s", t): g = "f"
-    elif M_SELF.search(t): g = "m"
     else:
-        r = uget(f"siraj:g:{uid}")
-        if r in ("f", "m"): g = r
-        else:
-            n = _norm((user.get("first_name") or "").strip()).split(" ")[0] if user.get("first_name") else ""
-            if n in {_norm(x) for x in F_NAMES} or n in T_F: g = "f"
-            elif n in {_norm(x) for x in M_NAMES} or n in T_M: g = "m"
-    if g:
-        GENDER[uid] = g; uset(f"siraj:g:{uid}", g)
+        n = fn.split(" ")[0] if fn else ""
+        if n in {_norm(x) for x in F_NAMES} or n in T_F: g = "f"
+        elif n in {_norm(x) for x in M_NAMES} or n in T_M: g = "m"
+    if g: GENDER[uid] = g   # name-based guesses are cached in memory only
     return g
 
 # ---------- moderation: delete swearing (groups only, silent) ----------
 BAD = ["كس","كسمك","كسم","كسامك","كسختك","كسختها","كسها","منيوك","منيك","منيوكة","شرموط","شرموطة","شرموطه","عرص","عرصة","عرصه",
-       "قحبة","قحبه","متناك","متناكة","نيك","نيكك","خول","زب","زبي","زبك","طيز","طيزك","ابن الشرموطة","ابن القحبة","يلعن ابوك","يلعن امك","يلعن دينك","يلعن ربك","كسمين","عاهرة","عاهره"]
+       "قحبة","قحبه","متناك","متناكة","نيك","نيكك","خول","زب","زبي","زبك","طيز","طيزك","ابن الشرموطة","ابن القحبة","يلعن ابوك","يلعن امك","يلعن دينك","يلعن ربك","كسمين","عاهرة","عاهره","ابن حرام","ولد حرام","ولاد حرام","ابن زنا","ولد زنا","ابن الزانية","ابن المتناكة","ابن العرص","يلعن شرفك","كس امك","كس اختك","كس اخت","كس ام"]
 BAD_EN = ["fuck","fucking","fucker","motherfucker","bitch","shit","dick","pussy","asshole","whore","slut"]
 def _norm(t):
     t = re.sub(r"[\u064B-\u065F\u0670\u0640]", "", t)
@@ -469,7 +476,8 @@ BAD_EN_RE = re.compile(r"(?<![a-z])(?:" + "|".join(BAD_EN) + r")(?![a-z])")
 INSULT_RE = re.compile(r"(?<![" + _AR + r"])(?:يا\s*(?:كلب|كلبه|حمار|حماره|غبي|غبيه|حيوان|حقير|حقيره|تافه|وسخ|وسخه|واطي|واطيه|زباله|معتوه|اهبل|هبله)|ابن الكلب|ابن الحمار|بنت الكلب|اخرس|اخرسي)(?![" + _AR + r"])")
 def is_profane(text):
     n = _norm(text)
-    return bool(BAD_RE.search(n) or BAD_EN_RE.search(n) or INSULT_RE.search(n))
+    return bool(BAD_RE.search(n) or BAD_EN_RE.search(n))
+def is_rude(text): return bool(INSULT_RE.search(_norm(text)))
 
 LINK_RE = re.compile(r"(?:https?://|www\.|t\.me/|telegram\.me/|(?<![\w.])[a-z0-9][a-z0-9-]*\.(?:com|net|org|me|io|ly|gg|tv|app|xyz|info|co|cc|link|site|online|store|fm|be|to)(?![a-z0-9]))", re.I)
 AR_RE = re.compile(r"[\u0600-\u06FF]")
@@ -496,6 +504,31 @@ def spam_action(m):
             "can_send_videos": False, "can_send_video_notes": False, "can_send_voice_notes": False, "can_send_polls": False,
             "can_send_other_messages": False, "can_add_web_page_previews": False, "can_invite_users": False})
     return ok
+
+ADM = {}
+def is_admin(chat, uid, m=None):
+    if m and m.get("sender_chat", {}).get("id") == chat: return True  # anonymous group admin
+    if not uid: return False
+    if uid == OWNER_ID: return True
+    hit = ADM.get((chat, uid))
+    if hit and time.time() - hit[0] < 300: return hit[1]
+    r = tg("getChatMember", chat_id=chat, user_id=uid)
+    ok = bool(r.get("ok") and r["result"].get("status") in ("creator", "administrator"))
+    if r.get("ok"): ADM[(chat, uid)] = (time.time(), ok)
+    return ok
+
+MUTED = {}
+def is_muted(chat):
+    if chat in MUTED: return MUTED[chat]
+    v = uget(f"siraj:mute:{chat}") == "1"
+    MUTED[chat] = v; return v
+def set_muted(chat, v):
+    MUTED[chat] = v
+    uset(f"siraj:mute:{chat}", "1" if v else "0")
+MUTE_RE = re.compile(r"^(?:اسكت|اسكتي|اسكتو|سكوت|صمت|لا ترد|ما ترد|بلاش ترد|توقف عن الرد|وقف رد|ولا كلمة)")
+UNMUTE_RE = re.compile(r"^(?:ارجع|رجع|فك الصمت|فك السكوت|احكي|رد علينا|اشتغل|مسموح ترد|بإمكانك الرد|ترد)")
+ADMIN_HINT = ("المتحدث مشرف في هالمجموعة: نفّذ طلبه المعقول بأدب وبدون نقاش (رد، توضيح، تغيير الأسلوب، صياغة إعلان للمجموعة...) "
+              "وجاوب بجملة قصيرة. بس بحدود القواعد: ممنوع شتائم أو إساءة أو محتوى جنسي أو إيموجي، وما تخترع حقائق، وما تحكي سياسة أو وطن إلا إذا طلب صراحة.")
 
 NOTICED = {}
 
@@ -534,6 +567,7 @@ def notice(chat, uid, text):
 def moderate(m):
     chat = m["chat"]["id"]; uid = m.get("from", {}).get("id", 0)
     t = m.get("text") or m.get("caption") or ""
+    if m["chat"]["type"] in ("group", "supergroup") and is_admin(chat, uid, m): return False  # admins are exempt
     if spam_msg(m) and spam_action(m): return True
     def delete():
         return bool(tg("deleteMessage", chat_id=chat, message_id=m["message_id"]).get("ok"))
@@ -543,6 +577,9 @@ def moderate(m):
             notice(chat, uid, "اهدى")
             return True
         return ok  # swallow only if actually deleted (admin rights present)
+    if t and addressed(m) and is_rude(t):
+        notice(chat, uid, "اهدى")  # mild insult aimed at Siraj: calm reply only, no deletion
+        return True
     if is_forward(m):
         return delete()
     if has_link(m) and not video_to_bot(m):
@@ -589,6 +626,14 @@ def on_message(m):
     if not allowed(chat, "msg", 300, 300): return  # anti-abuse ceiling only, never blocks normal chat
     q = strip_name(text)
     uid = m.get("from", {}).get("id", 0)
+    adm = m["chat"]["type"] in ("group", "supergroup") and is_admin(chat, uid, m)
+    if m["chat"]["type"] in ("group", "supergroup"):
+        if adm and MUTE_RE.search(q.strip()):
+            set_muted(chat, True); return send(chat, "حاضر.", mid)
+        if is_muted(chat):
+            if adm and UNMUTE_RE.search(q.strip()):
+                set_muted(chat, False); return send(chat, "تمام.", mid)
+            return  # muted by an admin: stay quiet
     nm = clean_name(m.get("from", {}).get("first_name"))
     g = gender_of({"id": uid, "first_name": nm}, text)
     first = not is_met(chat, uid)
@@ -599,8 +644,9 @@ def on_message(m):
             for p in e.get("parts", []):
                 if nm in p.get("text", ""):
                     p["text"] = p["text"].replace(nm, "الشخص")
-    ghint = {"f": "أنثى: خاطبها بصيغة المؤنث الغزاوية الكاملة بياء المخاطبة: إنتي، بدّكي، إلكي، عندكي، وعليكي، تعبانة، تسلميلي. ممنوع: تسلمي، وعليك، إنت، بدّك، إلك، عندك", "m": "ذكر: خاطبه بصيغة المذكر (إنتَ، بدَّك، تعبان)", "": "الجنس غير معروف: استعمل صيغة محايدة وتجنب ضمائر المذكر/المؤنث قدر الإمكان"}[g]
+    ghint = {"f": "أنثى: خاطبها بصيغة المؤنث الغزاوية الكاملة بياء المخاطبة: إنتي، بدّكي، إلكي، عندكي، وعليكي، تعبانة، تسلميلي. ممنوع: تسلمي، وعليك، إنت، بدّك، إلك، عندك", "m": "ذكر: خاطبه بصيغة المذكر (إنتَ، بدَّك، تعبان)", "": "الجنس غير معروف: خاطبه بصيغة المذكر افتراضياً (إنتَ، بدّك، عندك) وبدون أي ألقاب قرابة، ولا تستعمل المؤنث نهائياً"}[g]
     who = ("[المتحدث: %s، %s]" % (nm, ghint)) if (first and nm) else ("[المتحدث: %s]" % ghint)
+    if adm: who = who[:-1] + "، " + ADMIN_HINT + "]"
     urls = [u for u in URL_RE.findall(text) if any(s in u for s in VID_SITES)]
     if m["chat"]["type"] == "private":
         if q.startswith("/start"):
