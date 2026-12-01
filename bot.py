@@ -551,13 +551,17 @@ def resolve_username(chat, un):
     un = un.lower()
     if (chat, un) in UN_SEEN: return UN_SEEN[(chat, un)]
     r = ucmd("HGET", f"siraj:un:{chat}", un)
-    try: return int(r) if r else None
-    except Exception: return None
+    try:
+        if r: return int(r)
+    except Exception: pass
+    c = tg("getChat", chat_id="@" + un)  # only works for public channels/groups, rarely for users
+    if c.get("ok") and (c.get("result") or {}).get("type") == "private": return c["result"]["id"]
+    return None
 
-BAN_RE = re.compile(r"(?:^|\s)(?:احظر|احظره|احظرها|حظر|بان|اطرد|اطرده|اطردها|طرد)(?![\u0621-\u064A])")
+BAN_RE = re.compile(r"(?:^|\s)(?:احظر|احظره|احظرها|احضر|احضره|احضرها|حظر|حضر|حظره|بلوك|بلوكه|بلوكها|ban|بان|اطرد|اطرده|اطردها|طرد)(?![\u0621-\u064A])")
 KICK_RE = re.compile(r"(?:^|\s)(?:اطرد|اطرده|اطردها|طرد)(?![\u0621-\u064A])")
-RESTRICT_RE = re.compile(r"(?:^|\s)(?:قيد|قيده|قيدها|اكتم|اكتمه|اكتمها|كتم|اسكته|اسكتها|اسكت)(?![\u0621-\u064A])")
-DELETE_RE = re.compile(r"(?:^|\s)(?:احذف|احذفها|احذفه|امسح|امسحها|امسحه|شيل|شيلها)(?![\u0621-\u064A])")
+RESTRICT_RE = re.compile(r"(?:^|\s)(?:قيد|قيده|قيدها|قيّد|قيّده|اكتم|اكتمه|اكتمها|كتم|كتمه|اسكته|اسكتها|اسكت|ميوت|mute)(?![\u0621-\u064A])")
+DELETE_RE = re.compile(r"(?:^|\s)(?:احذف|احذفها|احذفه|امسح|امسحها|امسحه|شيل|شيلها|delete)(?![\u0621-\u064A])")
 def admin_target(m):
     rp = m.get("reply_to_message")
     if rp and rp.get("from"): return rp["from"]["id"], rp
@@ -578,7 +582,8 @@ def admin_command(m, q):
     tid, rp = admin_target(m)
     if not tid:
         # command with an @handle we have never seen: do nothing, say nothing
-        return bool(re.search(r"@(?!%s\b)[A-Za-z0-9_]{4,32}" % re.escape(BOT_USERNAME or "x"), m.get("text") or "", re.I))
+        if re.search(r"@(?!%s\b)[A-Za-z0-9_]{4,32}" % re.escape(BOT_USERNAME or "x"), m.get("text") or "", re.I): return True
+        return len(q.split()) <= 6  # short bare command with no target: never answer it as chat
     if tid == BOT_ID or is_admin(chat, tid): return True  # never act against admins, creator or himself
     ok = False
     if dele and not ban and not restr:
@@ -703,7 +708,7 @@ def on_message(m):
         if adm and MUTE_RE.search(q.strip()) and not (m.get("reply_to_message") and m["reply_to_message"].get("from", {}).get("id") not in (BOT_ID, None)):
             set_muted(chat, True); return send(chat, "حاضر.", mid)
         if adm and admin_command(m, q): return
-        if not adm and admin_target(m)[0] and (BAN_RE.search(_norm(q)) or RESTRICT_RE.search(_norm(q)) or DELETE_RE.search(_norm(q))): return  # moderation commands from non-admins are ignored
+        if not adm and (admin_target(m)[0] or re.search(r"@[A-Za-z0-9_]{4,32}", m.get("text") or "")) and (BAN_RE.search(_norm(q)) or RESTRICT_RE.search(_norm(q)) or DELETE_RE.search(_norm(q))): return  # moderation commands from non-admins are ignored
         if is_muted(chat):
             if adm and UNMUTE_RE.search(q.strip()):
                 set_muted(chat, False); return send(chat, "تمام.", mid)
