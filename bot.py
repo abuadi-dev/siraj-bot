@@ -530,6 +530,45 @@ UNMUTE_RE = re.compile(r"^(?:ارجع|رجع|فك الصمت|فك السكوت|�
 ADMIN_HINT = ("المتحدث مشرف في هالمجموعة: نفّذ طلبه المعقول بأدب وبدون نقاش (رد، توضيح، تغيير الأسلوب، صياغة إعلان للمجموعة...) "
               "وجاوب بجملة قصيرة. بس بحدود القواعد: ممنوع شتائم أو إساءة أو محتوى جنسي أو إيموجي، وما تخترع حقائق، وما تحكي سياسة أو وطن إلا إذا طلب صراحة.")
 
+BAN_RE = re.compile(r"(?:^|\s)(?:احظر|احظره|احظرها|حظر|بان|اطرد|اطرده|اطردها|طرد)(?![\u0621-\u064A])")
+KICK_RE = re.compile(r"(?:^|\s)(?:اطرد|اطرده|اطردها|طرد)(?![\u0621-\u064A])")
+RESTRICT_RE = re.compile(r"(?:^|\s)(?:قيد|قيده|قيدها|اكتم|اكتمه|اكتمها|كتم|اسكته|اسكتها|اسكت)(?![\u0621-\u064A])")
+DELETE_RE = re.compile(r"(?:^|\s)(?:احذف|احذفها|احذفه|امسح|امسحها|امسحه|شيل|شيلها)(?![\u0621-\u064A])")
+def admin_target(m):
+    rp = m.get("reply_to_message")
+    if rp and rp.get("from"): return rp["from"]["id"], rp
+    for e in (m.get("entities") or []):
+        if e.get("type") == "text_mention" and e.get("user"): return e["user"]["id"], None
+    return None, None
+
+def admin_command(m, q):
+    """Admin tells Siraj to ban / restrict / delete. Returns True if handled (acted or deliberately ignored)."""
+    chat = m["chat"]["id"]; n = _norm(q)
+    ban, restr, dele = BAN_RE.search(n), RESTRICT_RE.search(n), DELETE_RE.search(n)
+    if not (ban or restr or dele): return False
+    tid, rp = admin_target(m)
+    if not tid: return False
+    if tid == BOT_ID or is_admin(chat, tid): return True  # never act against admins, creator or himself
+    ok = False
+    if dele and not ban and not restr:
+        if rp: ok = bool(tg("deleteMessage", chat_id=chat, message_id=rp["message_id"]).get("ok"))
+    elif ban:
+        ok = bool(tg("banChatMember", chat_id=chat, user_id=tid).get("ok"))
+        if ok and KICK_RE.search(n): tg("unbanChatMember", chat_id=chat, user_id=tid, only_if_banned=True)
+        if ok and rp: tg("deleteMessage", chat_id=chat, message_id=rp["message_id"])
+    elif restr:
+        kw = {}
+        dur = re.search(r"(\d+)?\s*(ساعه|ساعة|يوم|اسبوع|دقيقه|دقيقة)", n)
+        if dur:
+            k = int(dur.group(1) or 1); unit = {"ساعه": 3600, "ساعة": 3600, "يوم": 86400, "اسبوع": 604800, "دقيقه": 60, "دقيقة": 60}[dur.group(2)]
+            kw["until_date"] = int(time.time()) + k * unit
+        ok = bool(tg("restrictChatMember", chat_id=chat, user_id=tid, permissions={
+            "can_send_messages": False, "can_send_audios": False, "can_send_documents": False, "can_send_photos": False,
+            "can_send_videos": False, "can_send_video_notes": False, "can_send_voice_notes": False, "can_send_polls": False,
+            "can_send_other_messages": False, "can_add_web_page_previews": False}, **kw).get("ok"))
+    if ok: send(chat, "تم.")
+    return True
+
 NOTICED = {}
 
 def has_link(m):
@@ -628,8 +667,10 @@ def on_message(m):
     uid = m.get("from", {}).get("id", 0)
     adm = m["chat"]["type"] in ("group", "supergroup") and is_admin(chat, uid, m)
     if m["chat"]["type"] in ("group", "supergroup"):
-        if adm and MUTE_RE.search(q.strip()):
+        if adm and MUTE_RE.search(q.strip()) and not (m.get("reply_to_message") and m["reply_to_message"].get("from", {}).get("id") not in (BOT_ID, None)):
             set_muted(chat, True); return send(chat, "حاضر.", mid)
+        if adm and admin_command(m, q): return
+        if not adm and admin_target(m)[0] and (BAN_RE.search(_norm(q)) or RESTRICT_RE.search(_norm(q)) or DELETE_RE.search(_norm(q))): return  # moderation commands from non-admins are ignored
         if is_muted(chat):
             if adm and UNMUTE_RE.search(q.strip()):
                 set_muted(chat, False); return send(chat, "تمام.", mid)
