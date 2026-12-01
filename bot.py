@@ -18,6 +18,18 @@ SYSTEM = ("أنت بوت تلغرام اسمك سراج، بتحكي بالله�
           "ممنوع المحتوى الجنسي أو المسيء. بتفيد الناس: معلومات، نصايح، قصص، ألغاز، نكت. "
           "ما تكذب: إذا ما بتعرف قول ما بعرف.")
 
+RATE = {}
+DL_SEM = threading.BoundedSemaphore(2)
+def allowed(chat, kind, limit, window=600):
+    now = time.time()
+    k = (chat, kind)
+    lst = [t for t in RATE.get(k, []) if now - t < window]
+    if len(lst) >= limit:
+        RATE[k] = lst; return False
+    lst.append(now); RATE[k] = lst
+    if len(RATE) > 5000: RATE.clear()
+    return True
+
 def tg(method, **kw):
     try:
         r = requests.post(f"{API}/{method}", json=kw, timeout=60)
@@ -84,8 +96,11 @@ def ytdl(url, audio=False):
     return files[0], info
 
 def do_video(chat, url, mid):
+    if not allowed(chat, "dl", 6):
+        return send(chat, "كتير تنزيلات بوقت قصير 😅 استنى كم دقيقة وجرب.", mid)
     send(chat, "لحظة، عم نزّلك الفيديو ⏳", mid)
     try:
+      with DL_SEM:
         path, info = ytdl(url)
         if os.path.getsize(path) > 49*1024*1024: raise RuntimeError("big")
         r = upload("sendVideo", "video", chat, path, mid, supports_streaming="true")
@@ -96,9 +111,12 @@ def do_video(chat, url, mid):
         send(chat, "ما قدرت أنزّل هالفيديو 😕 يمكن الموقع حاجبني أو الفيديو كبير/خاص. جرب رابط ثاني.", mid)
 
 def do_song(chat, query, mid):
-    send(chat, f"بدوّر على «{query}» 🎵", mid)
+    if not allowed(chat, "dl", 6):
+        return send(chat, "كتير طلبات بوقت قصير 😅 استنى كم دقيقة.", mid)
+    send(chat, f"بدوّر على «{query[:80]}» 🎵", mid)
     try:
-        path, info = ytdl(f"scsearch1:{query}", audio=True)
+        with DL_SEM:
+            path, info = ytdl(f"scsearch1:{query[:80]}", audio=True)
         r = upload("sendAudio", "audio", chat, path, mid, title=(info.get("title") or query)[:60],
                    performer=(info.get("uploader") or "")[:60])
         if not r.get("ok"): raise RuntimeError(str(r)[:200])
@@ -186,6 +204,7 @@ def on_message(m):
     chat = m["chat"]["id"]; mid = m["message_id"]
     text = m.get("text") or m.get("caption") or ""
     if not text or not addressed(m): return
+    if not allowed(chat, "msg", 12, 300): return
     q = strip_name(text)
     urls = [u for u in URL_RE.findall(text) if any(s in u for s in VID_SITES)]
     if q.startswith("/start"):
