@@ -381,12 +381,13 @@ def on_member(cmu):
 
 def on_message(m):
     chat = m["chat"]["id"]; mid = m["message_id"]
+    if m.get("from", {}).get("is_bot"): return  # anti-loop: ignore other bots
     if m["chat"]["type"] in ("group", "supergroup"):
         if any(u.get("id") == BOT_ID for u in m.get("new_chat_members", [])): return intro(chat)
         if moderate(m): return
     text = m.get("text") or m.get("caption") or ""
     if not text or not addressed(m): return
-    if not allowed(chat, "msg", 12, 300): return
+    if not allowed(chat, "msg", 300, 300): return  # anti-abuse ceiling only, never blocks normal chat
     q = strip_name(text)
     uid = m.get("from", {}).get("id", 0)
     g = gender_of(m.get("from", {}), text)
