@@ -495,15 +495,80 @@ def _norm(t):
 _AR = r"\u0621-\u064A"
 BAD_RE = re.compile(r"(?<![" + _AR + r"])(?:ي|يا)?(?:" + "|".join(re.escape(_norm(w)) for w in sorted(BAD, key=len, reverse=True)) + r")(?![" + _AR + r"])")
 BAD_EN_RE = re.compile(r"(?<![a-z])(?:" + "|".join(BAD_EN) + r")(?![a-z])")
+INSULT_RE = re.compile(r"(?<![" + _AR + r"])(?:يا\s*(?:كلب|كلبه|حمار|حماره|غبي|غبيه|حيوان|حقير|حقيره|تافه|وسخ|وسخه|واطي|واطيه|زباله|معتوه|اهبل|هبله)|ابن الكلب|ابن الحمار|بنت الكلب|اخرس|اخرسي)(?![" + _AR + r"])")
 def is_profane(text):
     n = _norm(text)
-    return bool(BAD_RE.search(n) or BAD_EN_RE.search(n))
+    return bool(BAD_RE.search(n) or BAD_EN_RE.search(n) or INSULT_RE.search(n))
+
+LINK_RE = re.compile(r"(?:https?://|www\.|t\.me/|telegram\.me/|(?<![\w.])[a-z0-9][a-z0-9-]*\.(?:com|net|org|me|io|ly|gg|tv|app|xyz|info|co|cc|link|site|online|store|fm|be|to)(?![a-z0-9]))", re.I)
+AR_RE = re.compile(r"[\u0600-\u06FF]")
+SPAM_EN = re.compile(r"\b(?:earn|earning|income|profit|payout|money|cash|dollars?|usdt|bitcoin|btc|crypto|invest\w*|forex|trading|hiring|vacanc\w*|job|jobs|work from home|part[- ]time|dm me|pm me|inbox me|text me|message me|contact me|whatsapp|onlyfans|nude|nudes|sexy|porn|xxx|adult|18\+|hookup|dating|girls|free gift|giveaway|click here|join now|promo)\b|[$£€]\s?\d|\d+\s?(?:usd|\$)", re.I)
+JOIN_TS = {}
+def spam_msg(m):
+    t = m.get("text") or m.get("caption") or ""
+    if not t.strip() or AR_RE.search(t): return False  # Arabic text is never treated as spam
+    if not re.search(r"[A-Za-z]", t): return False
+    if SPAM_EN.search(t): return True
+    chat = m["chat"]["id"]; uid = m.get("from", {}).get("id", 0)
+    recent = time.time() - JOIN_TS.get((chat, uid), 0) < 3600
+    return recent and (has_link(m) or bool(re.search(r"@\w{4,}|\+?\d[\d\s-]{8,}", t)))
+
+def spam_action(m):
+    chat = m["chat"]["id"]; uid = m.get("from", {}).get("id", 0)
+    if not uid or uid == OWNER_ID: return False
+    st = tg("getChatMember", chat_id=chat, user_id=uid)
+    if st.get("ok") and st["result"].get("status") in ("administrator", "creator"): return False
+    ok = bool(tg("deleteMessage", chat_id=chat, message_id=m["message_id"]).get("ok"))
+    if ok:
+        tg("restrictChatMember", chat_id=chat, user_id=uid, permissions={
+            "can_send_messages": False, "can_send_audios": False, "can_send_documents": False, "can_send_photos": False,
+            "can_send_videos": False, "can_send_video_notes": False, "can_send_voice_notes": False, "can_send_polls": False,
+            "can_send_other_messages": False, "can_add_web_page_previews": False, "can_invite_users": False})
+    return ok
+
+NOTICED = {}
+
+def has_link(m):
+    for key in ("entities", "caption_entities"):
+        for e in m.get(key, []) or []:
+            if e.get("type") in ("url", "text_link"): return True
+    return bool(LINK_RE.search(m.get("text") or m.get("caption") or ""))
+
+def is_forward(m):
+    return bool(m.get("forward_origin") or m.get("forward_date") or m.get("forward_from") or m.get("forward_from_chat"))
+
+def video_to_bot(m):
+    if not addressed(m): return False
+    t = m.get("text") or m.get("caption") or ""
+    urls = URL_RE.findall(t)
+    for e in (m.get("entities") or []) + (m.get("caption_entities") or []):
+        if e.get("type") == "text_link" and e.get("url"): urls.append(e["url"])
+    return bool(urls) and all(any(v in u for v in VID_SITES) for u in urls)
+
+def notice(chat, uid, text):
+    k = (chat, uid); now = time.time()
+    if now - NOTICED.get(k, 0) < 45: return
+    NOTICED[k] = now
+    send(chat, text)
 
 def moderate(m):
+    chat = m["chat"]["id"]; uid = m.get("from", {}).get("id", 0)
     t = m.get("text") or m.get("caption") or ""
+    if spam_msg(m) and spam_action(m): return True
+    def delete():
+        return bool(tg("deleteMessage", chat_id=chat, message_id=m["message_id"]).get("ok"))
     if t and is_profane(t):
-        r = tg("deleteMessage", chat_id=m["chat"]["id"], message_id=m["message_id"])
-        return bool(r.get("ok"))  # swallow only if actually deleted (admin rights present)
+        ok = delete()
+        if addressed(m):
+            notice(chat, uid, "اهدى")
+            return True
+        return ok  # swallow only if actually deleted (admin rights present)
+    if is_forward(m):
+        return delete()
+    if has_link(m) and not video_to_bot(m):
+        if delete():
+            notice(chat, uid, "ممنوع الروابط")
+            return True
     return False
 
 JOINED = {}
@@ -527,7 +592,10 @@ def on_member(cmu):
 
 def on_message(m):
     chat = m["chat"]["id"]; mid = m["message_id"]
-    if m.get("from", {}).get("is_bot"): return  # anti-loop: ignore other bots
+    if m.get("from", {}).get("is_bot"):  # anti-loop: ignore other bots, but still delete their spam
+        if m["chat"]["type"] in ("group", "supergroup") and spam_msg(m): spam_action(m)
+        return
+    for nm_ in m.get("new_chat_members", []) or []: JOIN_TS[(chat, nm_.get("id"))] = time.time()
     if OWNER_ID and m.get("from", {}).get("id") == OWNER_ID and (_st := (m.get("text") or "").strip().lower().split("@")[0].strip()) and (_st in ("/stats", "stats/") or (_st == "stats" and m["chat"]["type"] == "private")):
         return send(chat, stats_text())
     if m["chat"]["type"] in ("group", "supergroup"):
