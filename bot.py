@@ -537,8 +537,17 @@ def has_link(m):
 def is_forward(m):
     return bool(m.get("forward_origin") or m.get("forward_date") or m.get("forward_from") or m.get("forward_from_chat"))
 
+MCOUNT = {}
+def member_count(chat):
+    hit = MCOUNT.get(chat)
+    if hit and time.time() - hit[0] < 600: return hit[1]
+    n = tg("getChatMemberCount", chat_id=chat).get("result")
+    if isinstance(n, int): MCOUNT[chat] = (time.time(), n); return n
+    return hit[1] if hit else 0  # unknown: treat as small group
+
 def video_to_bot(m):
     if not addressed(m): return False
+    if member_count(m["chat"]["id"]) > 20: return False
     t = m.get("text") or m.get("caption") or ""
     urls = URL_RE.findall(t)
     for e in (m.get("entities") or []) + (m.get("caption_entities") or []):
@@ -626,7 +635,9 @@ def on_message(m):
         if q.startswith("/start"):
             welcome(chat)
         return
-    if urls: return do_video(chat, urls[0], mid)
+    if urls:
+        if member_count(chat) > 20: return  # video downloads only in groups of 20 members or fewer
+        return do_video(chat, urls[0], mid)
     if check_game(chat, q, mid): return
     if re.search(r"لعب|العاب|ألعاب|game", q, re.I): return game_menu(chat, mid)
     try: tg("sendChatAction", chat_id=chat, action="typing")  # show typing while the AI computes
