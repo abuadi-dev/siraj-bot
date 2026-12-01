@@ -35,16 +35,23 @@ def uset(key, val, ex=MEM_TTL):
 
 def hist_key(chat, uid): return f"siraj:h:{chat}:{uid}"
 
+HIST_TS = {}  # (chat, uid) -> last Redis load time
+
 def load_hist(chat, uid):
+    k = (chat, uid)
+    if k in HIST and time.time() - HIST_TS.get(k, 0) < 60:
+        return HIST[k]  # fresh in-process copy, skip a blocking Redis read
     raw = uget(hist_key(chat, uid))
     if raw:
         try:
             h = json.loads(raw)
             if isinstance(h, list):
-                HIST[(chat, uid)] = h
+                HIST[k] = h
+                HIST_TS[k] = time.time()
                 return h
         except Exception: pass
-    return HIST.setdefault((chat, uid), [])
+    HIST_TS[k] = time.time()
+    return HIST.setdefault(k, [])
 
 def save_hist(chat, uid, h):
     h = h[-20:]
@@ -175,7 +182,7 @@ def ai(chat, prompt, system=SYSTEM, who=None, uid=0):
     for model in ("gemini-flash-lite-latest", "gemini-flash-latest", "gemini-3.5-flash", "gemini-3.1-flash-lite"):
         try:
             r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                              headers={"x-goog-api-key": GEMINI}, json=body, timeout=40)
+                              headers={"x-goog-api-key": GEMINI}, json=body, timeout=20)
             j = r.json()
             t = "".join(p.get("text", "") for p in j["candidates"][0]["content"]["parts"] if not p.get("thought")).strip()
             if not t: raise ValueError("empty")
@@ -344,19 +351,20 @@ F_SELF = re.compile(r"(?:انا|أنا|انا\s)?\s*(?:تعبانة|زهقانة
 M_SELF = re.compile(r"(?:انا|أنا)\s+(?:تعبان|زهقان|مبسوط|زعلان|جوعان|نعسان|مشغول|فرحان|خايف|مريض|عصبي|حزين|ولد|شب|شاب|أخوك|اخوك)")
 def gender_of(user, text):
     uid = user.get("id")
+    if uid in GENDER: return GENDER[uid]  # cached: no network call per message
     t = _norm(text or "")
-    if F_SELF.search(t) and re.search(r"(?:انا|أنا|انا)\s", t): GENDER[uid] = "f"
-    elif M_SELF.search(t): GENDER[uid] = "m"
-    if uid in GENDER:
-        uset(f"siraj:g:{uid}", GENDER[uid]); return GENDER[uid]
-    g = uget(f"siraj:g:{uid}")
-    if g in ("f", "m"):
-        GENDER[uid] = g; return g
-    n = _norm((user.get("first_name") or "").strip()).split(" ")[0] if user.get("first_name") else ""
-    if n in {_norm(x) for x in F_NAMES} or n in T_F: g = "f"
-    elif n in {_norm(x) for x in M_NAMES} or n in T_M: g = "m"
-    else: return ""
-    GENDER[uid] = g; uset(f"siraj:g:{uid}", g)
+    g = ""
+    if F_SELF.search(t) and re.search(r"(?:انا|أنا|انا)\s", t): g = "f"
+    elif M_SELF.search(t): g = "m"
+    else:
+        r = uget(f"siraj:g:{uid}")
+        if r in ("f", "m"): g = r
+        else:
+            n = _norm((user.get("first_name") or "").strip()).split(" ")[0] if user.get("first_name") else ""
+            if n in {_norm(x) for x in F_NAMES} or n in T_F: g = "f"
+            elif n in {_norm(x) for x in M_NAMES} or n in T_M: g = "m"
+    if g:
+        GENDER[uid] = g; uset(f"siraj:g:{uid}", g)
     return g
 
 # ---------- moderation: delete swearing (groups only, silent) ----------
@@ -432,6 +440,8 @@ def on_message(m):
     if urls: return do_video(chat, urls[0], mid)
     if check_game(chat, q, mid): return
     if re.search(r"لعب|العاب|ألعاب|game", q, re.I): return game_menu(chat, mid)
+    try: tg("sendChatAction", chat_id=chat, action="typing")  # show typing while the AI computes
+    except Exception: pass
     mm = re.search(r"(?:أغنية|اغنية|أغنيه|اغنيه|اغاني|أغاني|song|شغل|شغّل)\s*(.*)", q, re.I)
     if mm and mm.group(1).strip(): return do_song(chat, mm.group(1).strip(), mid)
     if re.search(r"قصة|قصه|حكاية|احكي", q):
