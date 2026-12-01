@@ -80,10 +80,12 @@ def clean_name(raw):
     return words[0] if words else ""
 
 BADSEG_RE = re.compile(r"بالخدمة|بخدمتك|بخدمتكِ|لخدمتك|لأخدمك|حاضر ?ل|أقدملك|تشرّفت|شرّفني|يا غالي|يا غالية")
+PLACE_RE = re.compile(r"فلسطين|القدس|غزة|الضفة|الوطن|وطننا|بلادنا|بلدنا|الحبيبة|الاحتلال")
 
-def clean_reply(t, first, nm=""):
+def clean_reply(t, first, nm="", place_ok=False):
     t = EMOJI_RE.sub("", t or "")
-    segs = [s for s in re.split(r"(?<=[.!؟?\n])\s+", t) if not BADSEG_RE.search(s)]
+    segs = [s for s in re.split(r"(?<=[.!؟?\n])\s+", t)
+            if not BADSEG_RE.search(s) and (place_ok or not PLACE_RE.search(s))]
     t = " ".join(segs).strip()
     if not first:
         t = GREET_RE.sub("", t)
@@ -95,9 +97,9 @@ def clean_reply(t, first, nm=""):
     t = re.sub(r"[ \t]{2,}", " ", t).strip()
     return t or "تم."
 
-def finalize_reply(chat, uid, nm, t, first):
+def finalize_reply(chat, uid, nm, t, first, place_ok=False):
     """First answer to this person in this group: greet 'أهلاً يا <name>،'; later: no greeting, no name."""
-    t = clean_reply(t, first, nm)
+    t = clean_reply(t, first, nm, place_ok)
     if first and nm:
         MET.add((chat, uid)); uset(met_key(chat, uid), "1")
         t = f"أهلاً يا {nm}، " + t
@@ -413,6 +415,13 @@ def on_message(m):
     nm = clean_name(m.get("from", {}).get("first_name"))
     g = gender_of({"id": uid, "first_name": nm}, text)
     first = not is_met(chat, uid)
+    place_ok = bool(PLACE_RE.search(q))
+    if not first and nm:
+        hh = load_hist(chat, uid)  # scrub stored name so the model stops reusing it
+        for e in hh:
+            for p in e.get("parts", []):
+                if nm in p.get("text", ""):
+                    p["text"] = p["text"].replace(nm, "الشخص")
     ghint = {"f": "أنثى: خاطبها بصيغة المؤنث الفلسطينية الكاملة بياء المخاطبة: إنتي، بدّكي، إلكي، عندكي، وعليكي، تعبانة، تسلميلي. ممنوع: تسلمي، وعليك، إنت، بدّك، إلك، عندك", "m": "ذكر: خاطبه بصيغة المذكر (إنتَ، بدَّك، تعبان)", "": "الجنس غير معروف: استعمل صيغة محايدة وتجنب ضمائر المذكر/المؤنث قدر الإمكان"}[g]
     who = ("[المتحدث: %s، %s]" % (nm, ghint)) if (first and nm) else ("[المتحدث: %s]" % ghint)
     urls = [u for u in URL_RE.findall(text) if any(s in u for s in VID_SITES)]
@@ -427,12 +436,12 @@ def on_message(m):
     if mm and mm.group(1).strip(): return do_song(chat, mm.group(1).strip(), mid)
     if re.search(r"قصة|قصه|حكاية|احكي", q):
         t = ai_reply(chat, "احكيلي قصة قصيرة مفيدة (حوالي 120 كلمة) بالعامية الفلسطينية. " + q, who=who, uid=uid, fem=(g == "f"))
-        return human_send(chat, finalize_reply(chat, uid, nm, t or random.choice(STORIES), first), mid)
+        return human_send(chat, finalize_reply(chat, uid, nm, t or random.choice(STORIES), first, place_ok), mid)
     if re.search(r"نكتة|نكته|ضحكني", q):
         t = ai_reply(chat, "احكيلي نكتة نظيفة وجديدة. " + q, who=who, uid=uid, fem=(g == "f"))
-        return human_send(chat, finalize_reply(chat, uid, nm, t or random.choice(JOKES), first), mid)
+        return human_send(chat, finalize_reply(chat, uid, nm, t or random.choice(JOKES), first, place_ok), mid)
     t = ai_reply(chat, q or "مرحبا", who=who, uid=uid, fem=(g == "f")) if q else None
-    human_send(chat, finalize_reply(chat, uid, nm, t or random.choice(FIXED_CHAT), first), mid)
+    human_send(chat, finalize_reply(chat, uid, nm, t or random.choice(FIXED_CHAT), first, place_ok), mid)
 
 def handle(upd):
     try:
