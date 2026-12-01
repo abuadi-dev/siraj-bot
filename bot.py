@@ -20,7 +20,7 @@ SYSTEM = ("أنت بوت تلغرام اسمك سراج. بتحكي دايماً
           "ممنوع المحتوى الجنسي أو المسيء. بتفيد الناس: معلومات، نصايح، قصص، ألغاز، نكت. "
           "ما تكذب: إذا ما بتعرف قول ما بعرف. "
           "قواعد صارمة: رد بس على اللي انكتب فعلاً في الرسالة. ممنوع تتظاهر إنك بتتذكر محادثات قديمة أو تخترع مواضيع أو أحداث أو أسئلة عن شغلات ما انذكرت. "
-          "ممنوع تسأل أسئلة غريبة أو تستعمل كلمات مش مفهومة. خلي الرد من جملة لثلاث جمل قصار، بكلمات بسيطة ومعروفة بالعامية الفلسطينية.")
+          "ممنوع تسأل أسئلة غريبة أو تستعمل كلمات مش مفهومة. طول الرد على قد السؤال: الأصل رد قصير (سطر أو سطرين). بس إذا السؤال بدو شرح أو قصة أو تفصيل طوّل بقدر الحاجة وبدون حشو. استعمل كلمات بسيطة ومعروفة بالعامية الفلسطينية.")
 
 RATE = {}
 DL_SEM = threading.BoundedSemaphore(2)
@@ -55,8 +55,9 @@ def upload(method, field, chat, path, reply_to=None, **extra):
     return r.json()
 
 # ---------- AI ----------
-def ai(chat, prompt, system=SYSTEM):
+def ai(chat, prompt, system=SYSTEM, who=None):
     if not GEMINI: return None
+    if who: prompt = who + "\n" + prompt
     h = HIST.setdefault(chat, [])
     h.append({"role": "user", "parts": [{"text": prompt}]})
     del h[:-8]
@@ -213,6 +214,25 @@ WELCOME = ("أهلين، أنا سراج 🌟\n"
 def welcome(chat):
     send(chat, WELCOME, markup=kb([[{"text": "➕ أضفني لجروبك", "url": f"https://t.me/{BOT_USERNAME}?startgroup=true"}]]))
 
+# ---------- gender hints (Telegram has no gender field) ----------
+GENDER = {}   # user_id -> "f" / "m" (from self-reference); in memory, resets on restart
+F_NAMES = set("""فاطمة فاطمه مريم ميري ميرا سارة ساره سلمى سلمي ليلى ليلي نور نورا نوره هدى هدي رنا رنين رزان رهف ريم ريما دانا دانيا ديما دلال دعاء آية اية ايه أسماء اسماء اماني أماني امل أمل ايمان إيمان إسراء اسراء شهد شيماء شيما سمر سميرة سهى سهي سوسن سناء سجى سجي تسنيم تالا لينا لانا لمى لما لين جنى جنا جود جميلة حنان حنين خلود خديجة رغد رحمة روان رولا زينب زينة زهراء عائشة عايشة عبير علا آلاء الاء غادة غزل فرح فداء فيروز كريمة لجين لمار ليان مها منى منال ميس ميساء نادين ناديا نسرين نجلاء نهى هالة هبة هديل هناء هند هيفاء وفاء ولاء ياسمين يارا يسرى بشرى بيان بتول تقى جيهان حلا حور دينا ديالا روزان سلوى سندس سيرين شروق صفاء ضحى عبلة عهد غدير لبنى مروة مي ملك ميار نغم نوال هاجر وعد وئام ورود""".split())
+M_NAMES = set("""محمد احمد أحمد محمود مصطفى علي عمر خالد يوسف ابراهيم إبراهيم اسماعيل إسماعيل عبدالله عبد حسن حسين سامي سعيد سليمان طارق عادل عامر عثمان كريم ماجد مازن مروان معاذ منصور مؤمن نادر ناصر نبيل هاني هشام وليد ياسر يزن زيد زياد رامي رائد رياض سالم سائد سامر ساهر صالح صلاح ضياء طلال عدنان عاصم فادي فراس فهد فيصل قاسم لؤي ماهر مالك مجد محمد مهند موسى نضال نور الدين هيثم وسام وائل يحيى يعقوب انس أنس أسامة اسامة أيمن ايمن بسام بلال تامر جميل جهاد حاتم حمزة حمدان خليل ربيع رشاد رضا سفيان شادي شريف عدي عز عماد عيسى غسان غيث قصي كمال لطفي مجدي مراد ميسرة نايف نزار هادي والد يامن""".split())
+T_F = set("mariam maryam sara sarah salma layla leila laila nour noor nora huda rana reem rima dana dania lina lana jana joud ayah aya asma amal iman israa shahd samar sana tala farah hala hiba hind yasmin yara rawan rola rasha dina diana lama lean leen malak mai mays nadine rahaf razan raghad rahma zainab zeina fatima fatma esraa ola alaa duaa dua".split())
+T_M = set("mohamed mohammed mohammad muhammad ahmad ahmed mahmoud mustafa mostafa ali omar khaled yousef youssef yusuf ibrahim ismail abdullah abdallah hassan hussein sami said tariq tarek adel amer osama anas ayman bilal hamza hani hisham waleed walid yasser yazan ziad zaid rami raed fadi firas fahd faisal karim majed mazen marwan moaz mansour nader nasser nabil hadi hamzeh jihad khalil nizar saleh salah omar".split())
+F_SELF = re.compile(r"(?:انا|أنا|انا\s)?\s*(?:تعبانة|زهقانة|مبسوطة|زعلانة|جوعانة|نعسانة|مشغولة|فرحانة|خايفة|مريضة|عصبية|حزينة|بنت|أنثى|انثى|اختك|أختك)")
+M_SELF = re.compile(r"(?:انا|أنا)\s+(?:تعبان|زهقان|مبسوط|زعلان|جوعان|نعسان|مشغول|فرحان|خايف|مريض|عصبي|حزين|ولد|شب|شاب|أخوك|اخوك)")
+def gender_of(user, text):
+    uid = user.get("id")
+    t = _norm(text or "")
+    if F_SELF.search(t) and re.search(r"(?:انا|أنا|انا)\s", t): GENDER[uid] = "f"
+    elif M_SELF.search(t): GENDER[uid] = "m"
+    if uid in GENDER: return GENDER[uid]
+    n = _norm((user.get("first_name") or "").strip()).split(" ")[0] if user.get("first_name") else ""
+    if n in {_norm(x) for x in F_NAMES} or n in T_F: return "f"
+    if n in {_norm(x) for x in M_NAMES} or n in T_M: return "m"
+    return ""
+
 # ---------- moderation: delete swearing (groups only, silent) ----------
 BAD = ["كس","كسمك","كسم","كسامك","كسختك","كسختها","كسها","منيوك","منيك","منيوكة","شرموط","شرموطة","شرموطه","عرص","عرصة","عرصه",
        "قحبة","قحبه","متناك","متناكة","نيك","نيكك","خول","زب","زبي","زبك","طيز","طيزك","ابن الشرموطة","ابن القحبة","يلعن ابوك","يلعن امك","يلعن دينك","يلعن ربك","كسمين","عاهرة","عاهره"]
@@ -264,6 +284,9 @@ def on_message(m):
     if not text or not addressed(m): return
     if not allowed(chat, "msg", 12, 300): return
     q = strip_name(text)
+    g = gender_of(m.get("from", {}), text)
+    nm = (m.get("from", {}).get("first_name") or "").strip()
+    who = ("[المتحدث: %s، " % nm) + {"f": "أنثى: خاطبها بصيغة المؤنث (إنتِ، بدِك، تعبانة)", "m": "ذكر: خاطبه بصيغة المذكر (إنتَ، بدَّك، تعبان)", "": "الجنس غير معروف: استعمل صيغة محايدة وتجنب ضمائر المذكر/المؤنث قدر الإمكان"}[g] + "]"
     urls = [u for u in URL_RE.findall(text) if any(s in u for s in VID_SITES)]
     if m["chat"]["type"] == "private":
         if q.startswith("/start"):
@@ -275,12 +298,12 @@ def on_message(m):
     mm = re.search(r"(?:أغنية|اغنية|أغنيه|اغنيه|اغاني|أغاني|song|شغل|شغّل)\s*(.*)", q, re.I)
     if mm and mm.group(1).strip(): return do_song(chat, mm.group(1).strip(), mid)
     if re.search(r"قصة|قصه|حكاية|احكي", q):
-        t = ai(chat, "احكيلي قصة قصيرة مفيدة (حوالي 120 كلمة) بالعامية الفلسطينية. " + q)
+        t = ai(chat, "احكيلي قصة قصيرة مفيدة (حوالي 120 كلمة) بالعامية الفلسطينية. " + q, who=who)
         return send(chat, t or random.choice(STORIES), mid)
     if re.search(r"نكتة|نكته|ضحكني", q):
-        t = ai(chat, "احكيلي نكتة نظيفة وجديدة. " + q)
+        t = ai(chat, "احكيلي نكتة نظيفة وجديدة. " + q, who=who)
         return send(chat, t or random.choice(JOKES), mid)
-    t = ai(chat, q or "مرحبا") if q else None
+    t = ai(chat, q or "مرحبا", who=who) if q else None
     send(chat, t or (random.choice(FIXED_CHAT) if not q else random.choice(FIXED_CHAT)), mid)
 
 def handle(upd):
