@@ -559,6 +559,18 @@ def resolve_username(chat, un):
     return None
 
 BAN_RE = re.compile(r"(?:^|\s)(?:احظر|احظره|احظرها|احضر|احضره|احضرها|حظر|حضر|حظره|بلوك|بلوكه|بلوكها|ban|بان|اطرد|اطرده|اطردها|طرد)(?![\u0621-\u064A])")
+UNDO_RE = re.compile(r"(?:^|\s)(?:ارجعه|ارجعها|رجعه|رجعها|رجّعه|رجّعها|فكه|فكها|(?:شيل|فك|الغ|الغي|ارفع|رفع)\s*(?:ال)?(?:حظر|تقييد|قيد|كتم|بلوك|ميوت|ban))(?![\u0621-\u064A])")
+LAST = {}
+def set_last(chat, tid):
+    LAST[chat] = tid; uset(f"siraj:last:{chat}", str(tid), ex=7 * 24 * 3600)
+def get_last(chat):
+    if chat in LAST: return LAST[chat]
+    r = uget(f"siraj:last:{chat}")
+    try: return int(r) if r else None
+    except Exception: return None
+FULL_PERMS = {"can_send_messages": True, "can_send_audios": True, "can_send_documents": True, "can_send_photos": True,
+              "can_send_videos": True, "can_send_video_notes": True, "can_send_voice_notes": True, "can_send_polls": True,
+              "can_send_other_messages": True, "can_add_web_page_previews": True, "can_invite_users": True}
 KICK_RE = re.compile(r"(?:^|\s)(?:اطرد|اطرده|اطردها|طرد)(?![\u0621-\u064A])")
 RESTRICT_RE = re.compile(r"(?:^|\s)(?:قيد|قيده|قيدها|قيّد|قيّده|اكتم|اكتمه|اكتمها|كتم|كتمه|اسكته|اسكتها|اسكت|ميوت|mute)(?![\u0621-\u064A])")
 DELETE_RE = re.compile(r"(?:^|\s)(?:احذف|احذفها|احذفه|امسح|امسحها|امسحه|شيل|شيلها|delete)(?![\u0621-\u064A])")
@@ -577,19 +589,29 @@ def admin_target(m):
 def admin_command(m, q):
     """Admin tells Siraj to ban / restrict / delete. Returns True if handled (acted or deliberately ignored)."""
     chat = m["chat"]["id"]; n = _norm(q)
-    ban, restr, dele = BAN_RE.search(n), RESTRICT_RE.search(n), DELETE_RE.search(n)
-    if not (ban or restr or dele): return False
+    undo = UNDO_RE.search(n)
+    ban, restr, dele = (None, None, None) if undo else (BAN_RE.search(n), RESTRICT_RE.search(n), DELETE_RE.search(n))
+    if not (ban or restr or dele or undo): return False
     tid, rp = admin_target(m)
+    if not tid and undo and not re.search(r"@(?!%s\b)[A-Za-z0-9_]{4,32}" % re.escape(BOT_USERNAME or "x"), m.get("text") or "", re.I):
+        tid = get_last(chat)  # no target given: the last person banned/restricted in this group
+        if not tid: return True
     if not tid:
         # command with an @handle we have never seen: do nothing, say nothing
         if re.search(r"@(?!%s\b)[A-Za-z0-9_]{4,32}" % re.escape(BOT_USERNAME or "x"), m.get("text") or "", re.I): return True
         return len(q.split()) <= 6  # short bare command with no target: never answer it as chat
     if tid == BOT_ID or is_admin(chat, tid): return True  # never act against admins, creator or himself
     ok = False
-    if dele and not ban and not restr:
+    if undo:
+        r1 = tg("unbanChatMember", chat_id=chat, user_id=tid, only_if_banned=True)
+        r2 = tg("restrictChatMember", chat_id=chat, user_id=tid, permissions=FULL_PERMS)
+        ok = bool(r1.get("ok") or r2.get("ok"))
+        if ok and LAST.get(chat) == tid: LAST.pop(chat, None)
+    elif dele and not ban and not restr:
         if rp: ok = bool(tg("deleteMessage", chat_id=chat, message_id=rp["message_id"]).get("ok"))
     elif ban:
         ok = bool(tg("banChatMember", chat_id=chat, user_id=tid).get("ok"))
+        if ok: set_last(chat, tid)
         if ok and KICK_RE.search(n): tg("unbanChatMember", chat_id=chat, user_id=tid, only_if_banned=True)
         if ok and rp: tg("deleteMessage", chat_id=chat, message_id=rp["message_id"])
     elif restr:
@@ -602,6 +624,7 @@ def admin_command(m, q):
             "can_send_messages": False, "can_send_audios": False, "can_send_documents": False, "can_send_photos": False,
             "can_send_videos": False, "can_send_video_notes": False, "can_send_voice_notes": False, "can_send_polls": False,
             "can_send_other_messages": False, "can_add_web_page_previews": False}, **kw).get("ok"))
+    if ok and restr: set_last(chat, tid)
     if ok: send(chat, "تم.")
     return True
 
@@ -708,7 +731,7 @@ def on_message(m):
         if adm and MUTE_RE.search(q.strip()) and not (m.get("reply_to_message") and m["reply_to_message"].get("from", {}).get("id") not in (BOT_ID, None)):
             set_muted(chat, True); return send(chat, "حاضر.", mid)
         if adm and admin_command(m, q): return
-        if not adm and (admin_target(m)[0] or re.search(r"@[A-Za-z0-9_]{4,32}", m.get("text") or "")) and (BAN_RE.search(_norm(q)) or RESTRICT_RE.search(_norm(q)) or DELETE_RE.search(_norm(q))): return  # moderation commands from non-admins are ignored
+        if not adm and (admin_target(m)[0] or re.search(r"@[A-Za-z0-9_]{4,32}", m.get("text") or "")) and (UNDO_RE.search(_norm(q)) or BAN_RE.search(_norm(q)) or RESTRICT_RE.search(_norm(q)) or DELETE_RE.search(_norm(q))): return  # moderation commands from non-admins are ignored
         if is_muted(chat):
             if adm and UNMUTE_RE.search(q.strip()):
                 set_muted(chat, False); return send(chat, "تمام.", mid)
