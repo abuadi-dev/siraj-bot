@@ -135,6 +135,74 @@ def allowed(chat, kind, limit, window=600):
     if len(RATE) > 5000: RATE.clear()
     return True
 
+OWNER_ID = int(os.environ.get("OWNER_ID", "1700794283") or 1700794283)
+PEND = {}; PEND_LOCK = threading.Lock(); LAST_FLUSH = [time.time()]
+
+def ucmd(*args):
+    if not (UP_URL and UP_TOK): return None
+    try:
+        r = requests.post(UP_URL, headers={"Authorization": f"Bearer {UP_TOK}"}, json=[str(a) for a in args], timeout=8)
+        return r.json().get("result")
+    except Exception as e:
+        print("ucmd err", e); return None
+
+def reg_group(chat, title, added_by=None, active=True):
+    cur = ucmd("HGET", "siraj:groups", chat)
+    d = {}
+    try: d = json.loads(cur) if cur else {}
+    except Exception: d = {}
+    d["title"] = title or d.get("title", "")
+    d["active"] = active
+    if added_by: d["by"] = added_by; d["at"] = int(time.time())
+    d.setdefault("by", None); d.setdefault("at", int(time.time()))
+    ucmd("HSET", "siraj:groups", chat, json.dumps(d, ensure_ascii=False))
+
+KNOWN = {}
+def count_msg(m):
+    chat = m["chat"]["id"]
+    if chat not in KNOWN:
+        KNOWN[chat] = 1
+        if ucmd("HEXISTS", "siraj:groups", chat) != 1: reg_group(chat, m["chat"].get("title"))
+    with PEND_LOCK:
+        PEND[chat] = PEND.get(chat, 0) + 1
+        due = sum(PEND.values()) >= 25 or time.time() - LAST_FLUSH[0] > 120
+        if not due: return
+        batch = dict(PEND); PEND.clear(); LAST_FLUSH[0] = time.time()
+    for c, n in batch.items(): ucmd("HINCRBY", "siraj:cnt", c, n)
+
+def flush_counts():
+    with PEND_LOCK:
+        batch = dict(PEND); PEND.clear(); LAST_FLUSH[0] = time.time()
+    for c, n in batch.items(): ucmd("HINCRBY", "siraj:cnt", c, n)
+
+def stats_text():
+    flush_counts()
+    groups = ucmd("HGETALL", "siraj:groups") or []
+    cnt = ucmd("HGETALL", "siraj:cnt") or []
+    cm = {cnt[i]: int(cnt[i+1]) for i in range(0, len(cnt) - 1, 2)}
+    rows = []
+    for i in range(0, len(groups) - 1, 2):
+        try: d = json.loads(groups[i+1])
+        except Exception: continue
+        cid = groups[i]
+        if d.get("active", True):
+            r = tg("getChatMember", chat_id=cid, user_id=BOT_ID)
+            if r.get("ok") and r["result"].get("status") in ("left", "kicked"): d["active"] = False
+            elif r.get("description") and "chat not found" in r["description"].lower(): d["active"] = False
+        mc = tg("getChatMemberCount", chat_id=cid).get("result", "?") if d.get("active", True) else "-"
+        rows.append((cid, d, mc, cm.get(cid, 0)))
+    act = [r for r in rows if r[1].get("active", True)]
+    out = ["عدد القروبات الحالية: %d (غادر/انطرد من %d)" % (len(act), len(rows) - len(act)), ""]
+    for cid, d, mc, n in sorted(act, key=lambda r: -r[3]):
+        by = d.get("by")
+        who = "غير معروف (قبل التتبع)"
+        if by: who = (by.get("name") or "") + ((" @" + by["username"]) if by.get("username") else "") + " (%s)" % by.get("id")
+        out.append("- %s | أعضاء: %s | رسائل: %d | أضافه: %s" % (d.get("title") or cid, mc, n, who))
+    if act:
+        out += ["", "الأكثر نشاطاً: " + "، ".join("%s (%d)" % (r[1].get("title") or r[0], r[3]) for r in sorted(act, key=lambda r: -r[3])[:3])]
+    out.append("ملاحظة: عدّ الرسائل يبدأ من لحظة تفعيل هذا الأمر.")
+    return "\n".join(out)
+
 def tg(method, **kw):
     try:
         r = requests.post(f"{API}/{method}", json=kw, timeout=60)
@@ -192,6 +260,56 @@ def ai(chat, prompt, system=SYSTEM, who=None, uid=0):
             print("gemini err", model, repr(e), r.text[:150] if "r" in dir() else "")
     h.pop()
     return None
+
+# ---------- news (Google News RSS, free) ----------
+NEWS_RE = re.compile(r"أخبار|اخبار|خبر|مستجدات|عاجل|شو صار|شو في جديد|ايش صار|إيش صار|\bnews\b", re.I)
+NEWS_STOP = re.compile(r"آخر|اخر|أخر|شو|ايش|إيش|شو في|في|جديد|اليوم|الان|الآن|هلأ|هلق|عن|على|عندك|عندكم|بدي|بدّي|احكيلي|خبرني|خبرنا|قلي|قللي|الأخبار|الاخبار|أخبار|اخبار|خبر|مستجدات|عاجل|صار|news|\?|؟|!|،", re.I)
+
+NEWS_CACHE = {}
+def fetch_news(topic):
+    import xml.etree.ElementTree as ET
+    hit = NEWS_CACHE.get(topic)
+    if hit and time.time() - hit[0] < 300: return hit[1]
+    q = requests.utils.quote(topic)
+    urls = [("https://news.google.com/rss/search?q=" + q + "&hl=ar&gl=PS&ceid=PS:ar") if topic else "https://news.google.com/rss?hl=ar&gl=PS&ceid=PS:ar",
+            "https://www.bing.com/news/search?q=" + (q or requests.utils.quote("أخبار")) + "&format=rss&setlang=ar"]
+    out = []
+    for u in urls:
+        try:
+            r = requests.get(u, timeout=12, headers={"User-Agent": "Mozilla/5.0"})
+            if r.status_code != 200: continue
+            for it in ET.fromstring(r.content).iter("item"):
+                t = (it.findtext("title") or "").strip()
+                if t: out.append((t, (it.findtext("pubDate") or "")[:22]))
+                if len(out) >= 8: break
+        except Exception as e:
+            print("news fetch err", repr(e)[:100])
+        if out: break
+    if out: NEWS_CACHE[topic] = (time.time(), out)
+    return out
+
+def news_reply(q, ghint=""):
+    topic = re.sub(r"\s+", " ", NEWS_STOP.sub(" ", q)).strip()
+    if len(topic) < 3: topic = ""
+    items = fetch_news(topic)
+    if not items and topic: items = fetch_news("")
+    if not items: return "ما قدرت أجيب الأخبار هلأ، جرّب بعد شوي."
+    lines = "\n".join("- %s (%s)" % (t, d) for t, d in items)
+    sysm = ("أنت سراج، جدّي ومحترم، بتحكي باللهجة الفلسطينية. ردّك أخبار فقط من العناوين المعطاة بالأسفل، وما تضيف أي معلومة أو رقم أو اسم مش موجود فيها. "
+            "اذكر الخبر مباشرة وبوضوح بدون مقدمات وبدون إيموجي وبدون رأي أو تحليل، بحد أقصى 4 أسطر قصيرة. اذكر المصدر بين قوسين إن كان ظاهر بالعنوان. "
+            "إذا العناوين متضاربة أو غير واضحة قل صراحة إن الخبر غير مؤكد. إذا ما في عنوان بيجاوب على السؤال قل ما لقيت خبر مؤكد عن هالموضوع. " + ghint)
+    body = {"systemInstruction": {"parts": [{"text": sysm}]},
+            "contents": [{"role": "user", "parts": [{"text": "السؤال: %s\n\nالعناوين (من أخبار جوجل، التاريخ GMT):\n%s" % (q, lines)}]}],
+            "generationConfig": {"maxOutputTokens": 800, "temperature": 0.2}}
+    for model in ("gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-flash-latest"):
+        try:
+            j = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                              headers={"x-goog-api-key": GEMINI}, json=body, timeout=20).json()
+            t = "".join(p.get("text", "") for p in j["candidates"][0]["content"]["parts"] if not p.get("thought")).strip()
+            if t: return t
+        except Exception as e:
+            print("news ai err", model, repr(e))
+    return "\n".join(t for t, d in items[:3])
 
 FIXED_CHAT = ["أنا سراج.", "نعم، أنا سراج.", "تفضل، أنا سراج.", "أنا هنا."]
 
@@ -406,12 +524,21 @@ def on_member(cmu):
     c = cmu["chat"]
     if c["type"] not in ("group", "supergroup"): return
     old = cmu.get("old_chat_member", {}).get("status"); new = cmu.get("new_chat_member", {}).get("status")
-    if old in ("left", "kicked", None) and new in ("member", "administrator"):
+    fr = cmu.get("from", {})
+    if new in ("member", "administrator") and old in ("left", "kicked", None):
+        reg_group(c["id"], c.get("title"), {"id": fr.get("id"), "name": clean_name(fr.get("first_name")) or fr.get("first_name", ""), "username": fr.get("username", "")})
         intro(c["id"])
+    elif new in ("left", "kicked"):
+        reg_group(c["id"], c.get("title"), None, active=False)
 
 def on_message(m):
     chat = m["chat"]["id"]; mid = m["message_id"]
     if m.get("from", {}).get("is_bot"): return  # anti-loop: ignore other bots
+    if OWNER_ID and m.get("from", {}).get("id") == OWNER_ID and (m.get("text") or "").split("@")[0].strip() == "/stats":
+        return send(chat, stats_text())
+    if m["chat"]["type"] in ("group", "supergroup"):
+        try: count_msg(m)
+        except Exception as e: print("count err", e)
     if m["chat"]["type"] in ("group", "supergroup"):
         if any(u.get("id") == BOT_ID for u in m.get("new_chat_members", [])): return intro(chat)
         if moderate(m): return
@@ -442,6 +569,12 @@ def on_message(m):
     if re.search(r"لعب|العاب|ألعاب|game", q, re.I): return game_menu(chat, mid)
     try: tg("sendChatAction", chat_id=chat, action="typing")  # show typing while the AI computes
     except Exception: pass
+    if NEWS_RE.search(q):
+        try:
+            t = news_reply(q, ghint)
+            t = re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]", "", t).strip()
+            return human_send(chat, t, mid)
+        except Exception as e: print("news err", repr(e))
     mm = re.search(r"(?:أغنية|اغنية|أغنيه|اغنيه|اغاني|أغاني|song|شغل|شغّل)\s*(.*)", q, re.I)
     if mm and mm.group(1).strip(): return do_song(chat, mm.group(1).strip(), mid)
     if re.search(r"قصة|قصه|حكاية|احكي", q):
