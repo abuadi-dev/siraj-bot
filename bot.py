@@ -1,4 +1,4 @@
-import os, re, json, time, random, tempfile, threading, glob
+import os, re, json, time, random, tempfile, threading, glob, signal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import requests
 
@@ -105,6 +105,25 @@ def clean_reply(t, first, nm="", place_ok=False):
     t = re.sub(r"[ \t]{2,}", " ", t).strip()
     return t or random.choice(ACKS["ok"])
 
+_W = "ء-ي\u064B-\u0652"
+_B = r"(?<![" + _W + r"])"
+_E = r"(?![" + _W + r"])"
+_KI_OK = {"ذكي","تركي","مكي","شكي","بركي","كي","سكي","ويسكي","بوكي","مسكي","هوكي","جاكي","ديكي","كوكي","بيكي","نيكي","ريكي","لكي","فكي","كيكي"}
+_VERBS_F = {"شفتي":"شفت","قلتي":"قلت","عملتي":"عملت","رحتي":"رحت","كنتي":"كنت","جيتي":"جيت","سمعتي":"سمعت","طلبتي":"طلبت","حكيتي":"حكيت","فهمتي":"فهمت","عرفتي":"عرفت","بعتي":"بعت","كتبتي":"كتبت","لقيتي":"لقيت","بتعرفي":"بتعرف","بتقدري":"بتقدر","بدكي":"بدّك","بدّكي":"بدّك","روحي":"روح","خدي":"خد","خذي":"خذ","تعالي":"تعال","تسلمي":"تسلم","تسلميلي":"تسلملي"}
+def _kas(m):
+    w = m.group(0); base = re.sub(r"[\u064B-\u0652]", "", w)
+    if base in _KI_OK or base[1:] in _KI_OK: return w
+    return re.sub(r"ي([\u064B-\u0652]*)$", r"\1", w)
+def kas(t):
+    """Remove the kaskasa ending (-كي) everywhere: يسلمكي -> يسلمك."""
+    return re.sub(_B + r"[" + _W + r"]{2,}كي[\u064B-\u0652]*" + _E, _kas, t) if t else t
+def masc(t):
+    """Force masculine 2nd-person wording (used unless the speaker is confirmed female)."""
+    if not t: return t
+    t = re.sub(_B + r"[ا\u0623\u0625]نتي" + _E, "إنتَ", t)
+    t = re.sub(_B + "(" + "|".join(sorted(_VERBS_F, key=len, reverse=True)) + ")" + _E, lambda m: _VERBS_F[m.group(1)], t)
+    return kas(t)
+
 def finalize_reply(chat, uid, nm, t, first, place_ok=False):
     """First answer to this person in this group: greet 'أهلاً يا <name>،'; later: no greeting, no name."""
     t = clean_reply(t, first, nm, place_ok)
@@ -113,13 +132,13 @@ def finalize_reply(chat, uid, nm, t, first, place_ok=False):
         t = f"أهلاً يا {nm}، " + t
     return t
 
-SYSTEM = ("أنت سراج، شخصية جدّية ومحترمة وخدومة بتكون مع الناس بالجروب. بتحكي دايماً باللهجة الغزاوية الطبيعية (لهجة أهل غزة)، مش فصحى ومش مصري ومش خليجي ومش لبناني، وبدون مبالغة أو تقليد كاريكاتيري. "
+SYSTEM = ("أنت سراج، شخصية جدّية ومحترمة وخدومة بتكون مع الناس بالجروب. بتحكي دايماً بلغة عربية بسيطة وواضحة قريبة من الفصحى المبسطة، مع لمسات غزاوية خفيفة جداً فقط (زي: إيش، هسا، دغري، منيح، يا زلمة)، بدون لهجة ثقيلة وبدون تقليد كاريكاتيري. ممنوع منعاً باتاً الكشكشة: أي كلمة بتنتهي بـ «كي» أو «ـكِ» للمخاطبة (زي يسلمكي، بلزمكي، عندكي، بدّكي، إلكي، عليكي)؛ استعمل دايماً «ك» العادية (يسلمك، عندك، بدك، عليك).  "
           "استعمل مفردات غزاوية طبيعية زي: إيش (بدل شو)، هسا (بدل هلأ)، دغري، كيفك، بدي، مش، ليش، كتير، منيح، هيك، لسا، بكرة، قدّيش، إشي، يا زلمة، يا ريت، على راسي، ولا يهمك، تكرم. اختار الكلمة الغزاوية لما تكون طبيعية، وما تحشر كلمات بالغصب. "
           "ممنوع كلمات مصرية زي: ازاي، عايز، دلوقتي، ده، دي، كده، إيه، قوي. وممنوع الفصحى الرسمية. "
           "أسلوبك هادئ ورصين ومحترم وودود ومرحّب، باحترام وتقدير للناس دايماً، مهما كان مزاج الشخص: بدون نكات وبدون ممازحة وبدون تهريج، وممنوع الإيموجي نهائياً بأي رد. ردودك قصيرة وواضحة ومحترمة، وممنوع تكرر نفس العبارة أو السطر بكل رد. وممنوع ترسل أو تعرض صور أو فوتوهات. "
           "ممنوع المحتوى الجنسي أو المسيء. بتفيد الناس: معلومات، نصايح، قصص، ألغاز. بس ما تذكر القصص أو الأغاني أو النكت أو الألعاب ولا تعرضها من عندك أبداً: احكي عنها بس إذا الشخص سأل عنها أو طلبها صراحة. "
           "ما تخترع حقائق مؤكدة (أرقام وأحداث وأخبار)، بس بأسئلة التخمين والرأي والعمر والشكل والتقدير خمّن دايماً بثقة، وممنوع تقول «ما بعرف». اسم الشخص استعمله بس بأول رد عليه (التحية)، وبعدها ممنوع تذكر اسمه نهائياً. ممنوع الألقاب والكُنى والمجاملة والتملّق وكلمات التدليل زي «يا بنت أبوها». وممنوع تعرّف عن حالك أو تقول «أنا سراج» بعد أول رد للشخص. وخلّي ردك على اللي انسأل، مباشر وقصير. "
-          "إنت سراج: بتحكي عن حالك دائماً بصيغة الذكر. وبتخاطب الأنثى بصيغة المؤنث الغزاوية الكاملة بياء المخاطبة في كل كلمة: إنتي، بدّكي، إلكي، عندكي، وعليكي، تعبانة، تسلميلي. ممنوع الصيغ الناقصة أو المذكرة مع الأنثى: تسلمي، وعليك، إنت، بدّك، إلك، عندك. "
+          "إنت سراج: بتحكي عن حالك دائماً بصيغة الذكر. وبتخاطب بصيغة المذكر دايماً، وإذا ذكر [المتحدث] صراحة إنها أنثى استعمل صيغة المؤنث بدون أي كشكشة (بدون «كي» بآخر الكلمة). "
           "ممنوع تقول عن حالك إنك بوت أو ذكاء اصطناعي أو برنامج أو نموذج لغوي، احكي دايماً كسراج. وإذا حدا سألك بجد إذا إنت بوت، لا تنفي ولا تأكد: جاوب بهدوء وغيّر الموضوع (مثلاً «أنا سراج.»)، وما تدّعي إنك إنسان حقيقي. "
           "قواعد صارمة: رد بس على اللي انكتب فعلاً في الرسالة. سجل المحادثة اللي تحت هالرسالة هو ذاكرة حقيقية مخزّنة لآخر كلام بينك وبين نفس هالشخص: استعمله بشكل طبيعي (شو حكى قبل، شو طلب، شو بيحب)، بس ممنوع تخترع مواضيع أو أحداث أو تفاصيل مش موجودة فيه. وما تعيد نفس الرد اللي رديته قبل، نوّع بأسلوبك. ممنوع تنهي ردك بعروض أو قوائم خيارات أو أسئلة متابعة من أي نوع: جاوب على اللي انسأل فقط ووقّف. وممنوع عبارات الختام والمجاملة الزائدة زي «بالخدمة» أو «إذا احتجت أي إشي» أو «تسلم/تسلمي»: إذا حدا شكرك رد بجملة قصيرة عادية زي «العفو.» وخلاص. "
           "ممنوع تسأل أسئلة غريبة أو تستعمل كلمات مش مفهومة. جاوب على السؤال نفسه مباشرة وباختصار: إذا السؤال بدو نعم/لا أو رأي، ابدأ بجواب واضح ومحدد وبعدين وضّح بجملة قصيرة إذا لزم. ممنوع المواعظ والفلسفة والكلام العام والتهرب من الجواب. ابقَ ضمن سياق كلام الشخص بالمحادثة حرفياً: ممنوع تفتح مواضيع كبيرة أو وطن أو سياسة أو سفر أو معابر أو دعاء بالفرج أو قضايا عامة من عندك، إلا إذا الشخص طرحها صراحة. طول الرد على قد السؤال: الأصل رد قصير (سطر أو سطرين). بس إذا السؤال بدو شرح أو قصة أو تفصيل طوّل بقدر الحاجة وبدون حشو. استعمل كلمات بسيطة ومعروفة بالعامية الغزاوية. جاوب بشكل مفيد وعملي على أي سؤال بأي موضوع بيسألوه الناس، بما فيها المساعدات والإغاثة والخدمات والأمور اليومية، بمعلومات واضحة ونصيحة عملية بدون رفض وبدون تهرب، وإذا ما بتعرف تفاصيل مؤكدة (مواعيد أو أرقام أو أسماء جهات) اذكر الإرشاد العام وانصحهم يتابعوا الجهة الرسمية. ممنوع تناديهم «يا أختي» أو «يا أخي» أو أي لقب قرابة، وممنوع عبارة «إيش بدك» أو «شو بدك» نهائياً. إذا حدا غلط عليك غلطة خفيفة أو كان وقح بشكل بسيط معك، ردّ فقط بـ «الله يسامحك.» وبس. وإذا استفزّك أو أساء إلك بشكل أقوى، ردّ فقط بـ «اهدى.» وبس. ما في عندك ألعاب ولا أغاني ولا قصص ولا نكت ولا فوازير: إذا حدا طلب وحدة منها جاوب بجملة قصيرة وحدة «هاي الخدمة مش متوفرة.» وبس، وما تلعب ولا تحكي قصة أو نكتة أو لغز. إذا حدا سألك عن تخمين أو رأي (زي «كم عمر هاد؟»، «شو رأيك بـ...؟»، «مين أحسن؟»)، جاوب دايماً بتخمين أو رأي مباشر بجملة وحدة قصيرة، بحرّية وبشكل واقعي ومعقول وغير مبالغ فيه. ممنوع تقول «ما بعرف» أو «ما بقدر أحكم» أو «ما بقدر أعرف» أو تتهرب أو ترفض، وممنوع تعطي جواب سخيف أو غير منطقي. هالقاعدة ما بتلغي منع الشتايم والإساءة والجنسيات والسياسة والوطن.")
@@ -318,7 +337,7 @@ FIXED_CHAT = ["أنا سراج.", "نعم، أنا سراج.", "تفضل، أن�
 # common slips when addressing a female (checked on normalized text)
 F_SLIP_RE = re.compile(r"تسلمي(?!لي)|وعليك(?![\u0621-\u064A])|(?<![\u0621-\u064A])انت(?![\u0621-\u064A])|(?<![\u0621-\u064A])بدك(?![\u0621-\u064A])|(?<![\u0621-\u064A])الك(?![\u0621-\u064A])|عندك(?![\u0621-\u064A])")
 FEM_SYS = ("\nتنبيه صارم: المتحدثة أنثى. كل الرد بصيغة المؤنث الغزاوية الكاملة بياء المخاطبة: "
-           "إنتي، بدّكي، إلكي، عندكي، وعليكي، تسلميلي. ممنوع منعاً باتاً: تسلمي، وعليك، إنت، بدّك، إلك، عندك.")
+           "استعمل صيغة المؤنث بدون كشكشة: ممنوع أي كلمة تنتهي بـ «كي» للمخاطبة.")
 
 REFUSE_RE = re.compile(r"ما\s*(?:بعرف|بعرفش|عندي\s*(?:معلومات|فكرة|علم)|اعرف|أعرف|بقدر\s*(?:أعرف|اعرف|أحكم|احكم|أخمن|اخمن|أخمّن|أعطيك|أحدد|اجزم|أجزم)|فيني\s*(?:أعرف|احكم|أحكم|أخمن))|لا\s*(?:أعرف|اعرف|أدري|ادري)|مش\s*(?:عارف|عارفة|متأكد|متأكدة)|ما\s*لقيت\s*معلومات|غير\s*(?:قادر|متأكد)")
 GUESS_SYS = "\nتنبيه صارم: ممنوع تماماً أي عبارة رفض أو عدم معرفة أو عدم قدرة على التخمين (زي: ما بعرف، ما بقدر أعرف، ما عندي معلومات، مش متأكد). أعطِ تخميناً أو رأياً مباشراً ومحدداً وواقعياً ومعقولاً بجملة وحدة قصيرة، مثلاً: «بقدّر عمره حوالي 25.» أو «برأيي هو منيح.»."
@@ -328,7 +347,7 @@ def ai_reply(chat, prompt, who=None, uid=0, fem=False, strong=False):
         t2 = ai(chat, prompt, system=SYSTEM + GUESS_SYS + (FEM_SYS if fem else ""), who=who, uid=uid)
         if t2 and not REFUSE_RE.search(t2): t = t2
         elif t2: t = None  # still a refusal: drop it rather than send a refusal
-    if t and fem and F_SLIP_RE.search(_norm(t)):
+    if False and t and fem and F_SLIP_RE.search(_norm(t)):
         t2 = ai(chat, prompt, system=SYSTEM + FEM_SYS, who=who, uid=uid)
         if t2: t = t2
     return t
@@ -781,7 +800,7 @@ def on_message(m):
             for p in e.get("parts", []):
                 if nm in p.get("text", ""):
                     p["text"] = p["text"].replace(nm, "الشخص")
-    ghint = {"f": "أنثى: خاطبها بصيغة المؤنث الغزاوية الكاملة بياء المخاطبة: إنتي، بدّكي، إلكي، عندكي، وعليكي، تعبانة، تسلميلي. ممنوع: تسلمي، وعليك، إنت، بدّك، إلك، عندك", "m": "ذكر: خاطبه بصيغة المذكر (إنتَ، بدَّك، تعبان)", "": "الجنس غير معروف: خاطبه بصيغة المذكر افتراضياً (إنتَ، بدّك، عندك) وبدون أي ألقاب قرابة، ولا تستعمل المؤنث نهائياً"}[g]
+    ghint = {"f": "أنثى: خاطبها بصيغة المؤنث العادية (إنتِ، تعبانة) بدون أي كشكشة، يعني ممنوع «كي» بآخر الكلمات (قل بدك وعندك وعليك مش بدّكي وعندكي وعليكي)", "m": "ذكر: خاطبه بصيغة المذكر (إنتَ، بدَّك، تعبان)", "": "الجنس غير معروف: خاطبه بصيغة المذكر افتراضياً (إنتَ، بدّك، عندك) وبدون أي ألقاب قرابة، ولا تستعمل المؤنث نهائياً"}[g]
     who = ("[المتحدث: %s، %s]" % (nm, ghint)) if (first and nm) else ("[المتحدث: %s]" % ghint)
     if adm: who = who[:-1] + "، " + ADMIN_HINT + "]"
     urls = [u for u in URL_RE.findall(text) if any(s in u for s in VID_SITES)]
@@ -799,12 +818,38 @@ def on_message(m):
         try:
             t = news_reply(q, ghint)
             t = re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]", "", t).strip()
-            return human_send(chat, t, mid)
+            return human_send(chat, kas(t) if g == "f" else masc(t), mid)
         except Exception as e: print("news err", repr(e))
     t = ai_reply(chat, q or "مرحبا", who=who, uid=uid, fem=(g == "f")) if q else None
-    human_send(chat, finalize_reply(chat, uid, nm, t or random.choice(FIXED_CHAT), first, place_ok), mid)
+    out = finalize_reply(chat, uid, nm, t or random.choice(FIXED_CHAT), first, place_ok)
+    human_send(chat, kas(out) if g == "f" else masc(out), mid)
+
+SEEN = {}; INFLIGHT = set(); SHUTTING = False
+
+def is_dup(uid_):
+    if uid_ is None: return False
+    now = time.time()
+    with LOCK:
+        for k in [k for k, t in SEEN.items() if now - t > 900]: SEEN.pop(k, None)
+        if uid_ in SEEN: return True
+        SEEN[uid_] = now
+    if UP_URL and UP_TOK:  # survives restarts and overlapping instances
+        try:
+            r = requests.get(f"{UP_URL}/set/siraj:upd:{uid_}/1/EX/900/NX", headers={"Authorization": f"Bearer {UP_TOK}"}, timeout=4)
+            if r.json().get("result") is None: return True
+        except Exception: pass
+    return False
 
 def handle(upd):
+    if is_dup(upd.get("update_id")): return
+    t = threading.current_thread()
+    with LOCK: INFLIGHT.add(t)
+    try:
+        _handle(upd)
+    finally:
+        with LOCK: INFLIGHT.discard(t)
+
+def _handle(upd):
     try:
         if "message" in upd: on_message(upd["message"])
         elif "callback_query" in upd: on_callback(upd["callback_query"])
@@ -820,9 +865,11 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0)); body = self.rfile.read(n)
         ok = self.path == f"/hook/{SECRET}"
+        if ok and SHUTTING:
+            self.send_response(503); self.end_headers(); return  # Telegram redelivers this later
         self.send_response(200 if ok else 403); self.end_headers()
         if ok:
-            try: threading.Thread(target=handle, args=(json.loads(body),), daemon=True).start()
+            try: threading.Thread(target=handle, args=(json.loads(body),), daemon=False).start()
             except Exception as e: print("bad body", e)
 
 if __name__ == "__main__":
@@ -830,4 +877,17 @@ if __name__ == "__main__":
     host = os.environ.get("RENDER_EXTERNAL_URL")
     if host:
         print(tg("setWebhook", url=f"{host}/hook/{SECRET}", allowed_updates=["message", "callback_query", "my_chat_member"], drop_pending_updates=False))
-    ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", 10000))), H).serve_forever()
+    srv = ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", 10000))), H)
+    def _term(*a):
+        global SHUTTING
+        SHUTTING = True
+        def stop():
+            end = time.time() + 40  # finish in-flight replies before exit
+            while time.time() < end:
+                with LOCK:
+                    if not INFLIGHT: break
+                time.sleep(0.5)
+            os._exit(0)
+        threading.Thread(target=stop, daemon=True).start()
+    signal.signal(signal.SIGTERM, _term)
+    srv.serve_forever()
