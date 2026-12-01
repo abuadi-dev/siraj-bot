@@ -1,0 +1,232 @@
+import os, re, json, time, random, tempfile, threading, glob
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import requests
+
+TOKEN = os.environ["BOT_TOKEN"]
+SECRET = os.environ.get("HOOK_SECRET", "siraj")
+GEMINI = os.environ.get("GEMINI_API_KEY", "")
+NAME_WORDS = ["سراج", "سِراج", "siraj", "seraj"]
+API = f"https://api.telegram.org/bot{TOKEN}"
+BOT_USERNAME = ""
+BOT_ID = 0
+LOCK = threading.Lock()
+GAMES = {}   # chat_id -> state
+HIST = {}    # chat_id -> recent turns
+
+SYSTEM = ("أنت بوت تلغرام اسمك سراج، بتحكي باللهجة الفلسطينية. بتتأقلم مع مزاج الشخص: "
+          "ظريف ومرِح مع المرِح، وجدي ومحترم مع الجدي. ردودك قصيرة وواضحة وفيها إيموجي بشكل معتدل. "
+          "ممنوع المحتوى الجنسي أو المسيء. بتفيد الناس: معلومات، نصايح، قصص، ألغاز، نكت. "
+          "ما تكذب: إذا ما بتعرف قول ما بعرف.")
+
+def tg(method, **kw):
+    try:
+        r = requests.post(f"{API}/{method}", json=kw, timeout=60)
+        return r.json()
+    except Exception as e:
+        print("tg err", method, e); return {}
+
+def send(chat, text, reply_to=None, markup=None):
+    kw = dict(chat_id=chat, text=text[:4000])
+    if reply_to: kw["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
+    if markup: kw["reply_markup"] = markup
+    return tg("sendMessage", **kw)
+
+def upload(method, field, chat, path, reply_to=None, **extra):
+    data = {"chat_id": chat, **extra}
+    if reply_to: data["reply_parameters"] = json.dumps({"message_id": reply_to, "allow_sending_without_reply": True})
+    with open(path, "rb") as f:
+        r = requests.post(f"{API}/{method}", data=data, files={field: f}, timeout=300)
+    return r.json()
+
+# ---------- AI ----------
+def ai(chat, prompt, system=SYSTEM):
+    if not GEMINI: return None
+    h = HIST.setdefault(chat, [])
+    h.append({"role": "user", "parts": [{"text": prompt}]})
+    del h[:-8]
+    body = {"systemInstruction": {"parts": [{"text": system}]}, "contents": h,
+            "generationConfig": {"maxOutputTokens": 700, "temperature": 0.9}}
+    for model in ("gemini-2.0-flash", "gemini-1.5-flash"):
+        try:
+            r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                              params={"key": GEMINI}, json=body, timeout=40)
+            j = r.json()
+            t = j["candidates"][0]["content"]["parts"][0]["text"].strip()
+            h.append({"role": "model", "parts": [{"text": t}]}); del h[:-8]
+            return t
+        except Exception as e:
+            print("gemini err", model, e, getattr(r, "text", "")[:200])
+    h.pop()
+    return None
+
+FIXED_CHAT = ["أنا سراج 🌟 جاهز: ابعتلي رابط تيك توك/انستا/فيسبوك/X وبنزللك الفيديو، أو اكتب «سراج لعبة» أو «سراج قصة» أو «سراج أغنية <اسم>».",
+              "تحت أمرك 🙌 جرب «سراج لعبة» أو «سراج نكتة» أو ابعت رابط فيديو."]
+JOKES = ["مرة واحد بخيل اشترى ساعة بدون عقارب، قال: بدي أوفر الوقت 😂",
+         "واحد سأل صاحبه: ليش بتحط الساعة بالثلاجة؟ قله: بدي الوقت يمر ببرود 🧊",
+         "معلم سأل: مين بيعرف الغرب؟ قام طالب: أنا بعرف... بس بالخرايط 🗺️😅"]
+STORIES = ["كان في ولد اسمه سامي، لقى محفظة فيها مصاري كتير بالشارع. كان محتاج، بس رجّعها لصاحبها. صاحب المحفظة صار يبعتله شغل وبركة بحياته. الأمانة بتجيب الخير 🌿"]
+
+# ---------- video / audio ----------
+URL_RE = re.compile(r"https?://[^\s]+")
+VID_SITES = ("tiktok.com", "instagram.com", "facebook.com", "fb.watch", "fb.com", "twitter.com", "x.com", "vm.tiktok", "vt.tiktok")
+
+def ytdl(url, audio=False):
+    import yt_dlp
+    d = tempfile.mkdtemp()
+    opts = {"outtmpl": os.path.join(d, "%(id)s.%(ext)s"), "quiet": True, "noplaylist": True, "max_filesize": 49*1024*1024,
+            "format": "bestaudio[ext=m4a]/bestaudio/best" if audio else "best[filesize<48M][ext=mp4]/best[ext=mp4]/best",
+            "socket_timeout": 30, "retries": 2}
+    with yt_dlp.YoutubeDL(opts) as y:
+        info = y.extract_info(url, download=True)
+        if "entries" in info: info = info["entries"][0]
+    files = [f for f in glob.glob(os.path.join(d, "*")) if not f.endswith((".part", ".json"))]
+    if not files: raise RuntimeError("no file")
+    return files[0], info
+
+def do_video(chat, url, mid):
+    send(chat, "لحظة، عم نزّلك الفيديو ⏳", mid)
+    try:
+        path, info = ytdl(url)
+        if os.path.getsize(path) > 49*1024*1024: raise RuntimeError("big")
+        r = upload("sendVideo", "video", chat, path, mid, supports_streaming="true")
+        if not r.get("ok"): raise RuntimeError(str(r)[:200])
+        os.remove(path)
+    except Exception as e:
+        print("video fail", url, e)
+        send(chat, "ما قدرت أنزّل هالفيديو 😕 يمكن الموقع حاجبني أو الفيديو كبير/خاص. جرب رابط ثاني.", mid)
+
+def do_song(chat, query, mid):
+    send(chat, f"بدوّر على «{query}» 🎵", mid)
+    try:
+        path, info = ytdl(f"scsearch1:{query}", audio=True)
+        r = upload("sendAudio", "audio", chat, path, mid, title=(info.get("title") or query)[:60],
+                   performer=(info.get("uploader") or "")[:60])
+        if not r.get("ok"): raise RuntimeError(str(r)[:200])
+        os.remove(path)
+    except Exception as e:
+        print("song fail", e)
+        send(chat, "ما لقيت/ما قدرت أنزّل هالأغنية 😕 جرب اسم تاني أو ابعت رابط ساوند كلاود.", mid)
+
+# ---------- games ----------
+TRIVIA = [("شو عاصمة فلسطين التاريخية اللي فيها المسجد الأقصى؟", ["القدس", "الخليل", "نابلس", "غزة"], 0),
+          ("كم عدد أركان الإسلام؟", ["3", "5", "6", "7"], 1),
+          ("أكبر كوكب بالمجموعة الشمسية؟", ["زحل", "المشتري", "الأرض", "المريخ"], 1),
+          ("كم يوم بالأسبوع؟", ["5", "6", "7", "8"], 2),
+          ("شو أطول نهر بالعالم؟", ["النيل", "الأمازون", "الفرات", "الأردن"], 0),
+          ("كم سورة بالقرآن؟", ["99", "114", "120", "100"], 1)]
+RIDDLES = [("شي كل ما أخدت منو كبر؟", "الحفرة"), ("بيمشي بلا رجلين وبيبكي بلا عيون؟", "السحاب"),
+           ("إلو أسنان وما بياكل؟", "المشط"), ("شو الشي اللي بيكتب وما بيقرا؟", "القلم")]
+
+def kb(rows): return {"inline_keyboard": rows}
+
+def game_menu(chat, mid):
+    send(chat, "اختار لعبة 🎮", mid, kb([
+        [{"text": "🔢 خمّن الرقم", "callback_data": "g:num"}, {"text": "❓ سؤال ثقافي", "callback_data": "g:triv"}],
+        [{"text": "🧩 لغز", "callback_data": "g:riddle"}, {"text": "✊ حجر ورقة مقص", "callback_data": "g:rps"}]]))
+
+def on_callback(cq):
+    chat = cq["message"]["chat"]["id"]; d = cq["data"]; qid = cq["id"]
+    tg("answerCallbackQuery", callback_query_id=qid)
+    if d == "g:num":
+        GAMES[chat] = {"type": "num", "n": random.randint(1, 50), "tries": 0}
+        send(chat, "فكرت برقم من 1 لـ 50 🔢 اكتبوا «سراج <رقم>» وخمّنوه!")
+    elif d == "g:triv":
+        q, opts, ans = random.choice(TRIVIA)
+        send(chat, "❓ " + q, markup=kb([[{"text": o, "callback_data": f"t:{int(i==ans)}:{opts[ans]}"}] for i, o in enumerate(opts)]))
+    elif d.startswith("t:"):
+        _, ok, ans = d.split(":", 2)
+        who = cq["from"].get("first_name", "")
+        send(chat, f"{'✅ صح يا ' + who + '! 🎉' if ok == '1' else '❌ غلط يا ' + who + '، الجواب: ' + ans}")
+    elif d == "g:riddle":
+        q, a = random.choice(RIDDLES)
+        GAMES[chat] = {"type": "riddle", "a": a}
+        send(chat, f"🧩 {q}\nاكتبوا «سراج <جوابكم>»")
+    elif d == "g:rps":
+        send(chat, "اختار ✊✋✌️", markup=kb([[{"text": "✊ حجر", "callback_data": "r:0"}, {"text": "✋ ورقة", "callback_data": "r:1"}, {"text": "✌️ مقص", "callback_data": "r:2"}]]))
+    elif d.startswith("r:"):
+        u = int(d[2:]); b = random.randint(0, 2); nm = ["حجر ✊", "ورقة ✋", "مقص ✌️"]
+        res = "تعادل 🤝" if u == b else ("فزت أنت 🎉" if (u - b) % 3 == 1 else "فزت أنا 😎")
+        send(chat, f"أنا اخترت {nm[b]}، وأنت {nm[u]} → {res}")
+
+def check_game(chat, text, mid):
+    g = GAMES.get(chat)
+    if not g: return False
+    if g["type"] == "num":
+        m = re.search(r"\d+", text)
+        if not m: return False
+        n = int(m.group()); g["tries"] += 1
+        if n == g["n"]:
+            send(chat, f"🎉 صح! الرقم {n}، بـ {g['tries']} محاولات", mid); GAMES.pop(chat)
+        else:
+            send(chat, "أصغر من هيك ⬇️" if n > g["n"] else "أكبر من هيك ⬆️", mid)
+        return True
+    if g["type"] == "riddle":
+        if g["a"] in text:
+            send(chat, "🎉 برافو! الجواب صح", mid); GAMES.pop(chat)
+        else:
+            send(chat, "لا مش هيك 🤔 جرب كمان", mid)
+        return True
+    return False
+
+# ---------- routing ----------
+def strip_name(text):
+    t = text
+    for w in NAME_WORDS + ["@" + BOT_USERNAME]:
+        t = re.sub(re.escape(w), " ", t, flags=re.I)
+    return re.sub(r"\s+", " ", t).strip(" ،,:!؟?")
+
+def addressed(m):
+    if m["chat"]["type"] == "private": return True
+    t = (m.get("text") or m.get("caption") or "")
+    if any(w in t.lower() for w in [x.lower() for x in NAME_WORDS]) or ("@" + BOT_USERNAME).lower() in t.lower(): return True
+    rp = m.get("reply_to_message")
+    return bool(rp and rp.get("from", {}).get("id") == BOT_ID)
+
+def on_message(m):
+    chat = m["chat"]["id"]; mid = m["message_id"]
+    text = m.get("text") or m.get("caption") or ""
+    if not text or not addressed(m): return
+    q = strip_name(text)
+    urls = [u for u in URL_RE.findall(text) if any(s in u for s in VID_SITES)]
+    if q.startswith("/start"):
+        send(chat, "أهلين، أنا سراج 🌟 ناديني بالاسم بأي وقت: «سراج لعبة»، «سراج قصة»، «سراج أغنية <اسم>»، أو ابعت رابط فيديو."); return
+    if urls: return do_video(chat, urls[0], mid)
+    if check_game(chat, q, mid): return
+    if re.search(r"لعب|العاب|ألعاب|game", q, re.I): return game_menu(chat, mid)
+    mm = re.search(r"(?:أغنية|اغنية|أغنيه|اغنيه|اغاني|أغاني|song|شغل|شغّل)\s*(.*)", q, re.I)
+    if mm and mm.group(1).strip(): return do_song(chat, mm.group(1).strip(), mid)
+    if re.search(r"قصة|قصه|حكاية|احكي", q):
+        t = ai(chat, "احكيلي قصة قصيرة مفيدة (حوالي 120 كلمة) بالعامية الفلسطينية. " + q)
+        return send(chat, t or random.choice(STORIES), mid)
+    if re.search(r"نكتة|نكته|ضحكني", q):
+        t = ai(chat, "احكيلي نكتة نظيفة وجديدة. " + q)
+        return send(chat, t or random.choice(JOKES), mid)
+    t = ai(chat, q or "مرحبا") if q else None
+    send(chat, t or (random.choice(FIXED_CHAT) if not q else random.choice(FIXED_CHAT)), mid)
+
+def handle(upd):
+    try:
+        if "message" in upd: on_message(upd["message"])
+        elif "callback_query" in upd: on_callback(upd["callback_query"])
+    except Exception as e:
+        print("handle err", repr(e))
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b"ok siraj")
+    def do_HEAD(self): self.send_response(200); self.end_headers()
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0)); body = self.rfile.read(n)
+        ok = self.path == f"/hook/{SECRET}"
+        self.send_response(200 if ok else 403); self.end_headers()
+        if ok:
+            try: threading.Thread(target=handle, args=(json.loads(body),), daemon=True).start()
+            except Exception as e: print("bad body", e)
+
+if __name__ == "__main__":
+    me = tg("getMe")["result"]; BOT_USERNAME = me["username"]; BOT_ID = me["id"]
+    host = os.environ.get("RENDER_EXTERNAL_URL")
+    if host:
+        print(tg("setWebhook", url=f"{host}/hook/{SECRET}", allowed_updates=["message", "callback_query"], drop_pending_updates=False))
+    ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", 10000))), H).serve_forever()
