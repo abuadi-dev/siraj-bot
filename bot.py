@@ -507,16 +507,12 @@ def moderate(m):
     return False
 
 JOINED = {}
-INTRO = ("هلا فيكم 👋 أنا سراج.\n"
-         "ارفعوني مشرف مع صلاحية حذف الرسائل عشان أشتغل صح.\n\n"
-         "كيف تناديوني؟ اكتبوا «سراج» أو @{u} أو ردوا على رسائلي. جربوا:\n"
-         "• سراج لعبة\n• سراج قصة\n• سراج أغنية <اسم>\n• أو ابعتوا رابط فيديو (تيك توك/انستا/فيسبوك/X)\n\n"
-         "وبحذف الشتايم عشان يضل الجو نظيف 🧹")
+INTRO = "السلام عليكم، أنا سراج. يرجى رفعي مشرفاً مع صلاحية حذف الرسائل حتى أعمل بشكل صحيح، وناديني باسمي متى احتجتم."
 def intro(chat):
     now = time.time()
     if now - JOINED.get(chat, 0) < 120: return
     JOINED[chat] = now
-    send(chat, INTRO.format(u=BOT_USERNAME))
+    send(chat, INTRO)
 
 def on_member(cmu):
     c = cmu["chat"]
