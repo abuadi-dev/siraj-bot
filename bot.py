@@ -5,22 +5,61 @@ import requests
 TOKEN = os.environ["BOT_TOKEN"]
 SECRET = os.environ.get("HOOK_SECRET", "siraj")
 GEMINI = os.environ.get("GEMINI_API_KEY", "")
+UP_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
+UP_TOK = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
 NAME_WORDS = ["سراج", "سِراج", "siraj", "seraj"]
 API = f"https://api.telegram.org/bot{TOKEN}"
 BOT_USERNAME = ""
 BOT_ID = 0
 LOCK = threading.Lock()
 GAMES = {}   # chat_id -> state
-HIST = {}    # chat_id -> recent turns
+HIST = {}    # (chat_id, user_id) -> recent turns (in-process fallback cache)
+MEM_TTL = 30 * 24 * 3600  # ~30 days
+
+def uget(key):
+    if not (UP_URL and UP_TOK): return None
+    try:
+        r = requests.get(f"{UP_URL}/get/{requests.utils.quote(key, safe='')}",
+                         headers={"Authorization": f"Bearer {UP_TOK}"}, timeout=8)
+        return r.json().get("result")
+    except Exception as e:
+        print("uget err", e); return None
+
+def uset(key, val, ex=MEM_TTL):
+    if not (UP_URL and UP_TOK): return
+    try:
+        requests.post(UP_URL, headers={"Authorization": f"Bearer {UP_TOK}"},
+                      json=["SET", key, val, "EX", str(ex)], timeout=8)
+    except Exception as e:
+        print("uset err", e)
+
+def hist_key(chat, uid): return f"siraj:h:{chat}:{uid}"
+
+def load_hist(chat, uid):
+    raw = uget(hist_key(chat, uid))
+    if raw:
+        try:
+            h = json.loads(raw)
+            if isinstance(h, list):
+                HIST[(chat, uid)] = h
+                return h
+        except Exception: pass
+    return HIST.setdefault((chat, uid), [])
+
+def save_hist(chat, uid, h):
+    h = h[-20:]
+    HIST[(chat, uid)] = h
+    try: uset(hist_key(chat, uid), json.dumps(h, ensure_ascii=False))
+    except Exception as e: print("hist save err", e)
 
 SYSTEM = ("أنت سراج، شخصية ظريفة وخدومة بتكون مع الناس بالجروب. بتحكي دايماً باللهجة الفلسطينية الشعبية (لهجة أهل فلسطين/الشام)، مش فصحى ومش مصري ومش خليجي. "
           "استعمل كلمات زي: شو، هلأ، كيفك، بدي، مش، ليش، كتير، منيح، هيك، هاد، هاي، إشي، يا زلمة، يا ريت، تكرم. "
           "ممنوع كلمات مصرية زي: ازاي، عايز، دلوقتي، ده، دي، كده، إيه، قوي. وممنوع الفصحى الرسمية. "
           "بتتأقلم مع مزاج الشخص: ظريف ومرِح مع المرِح، وجدي ومحترم مع الجدي. ردودك قصيرة وواضحة وفيها إيموجي بشكل معتدل. "
           "ممنوع المحتوى الجنسي أو المسيء. بتفيد الناس: معلومات، نصايح، قصص، ألغاز، نكت. "
-          "ما تكذب: إذا ما بتعرف قول ما بعرف. "
+          "ما تكذب: إذا ما بتعرف قول ما بعرف. خاطب كل شخص باسمه وبلي يناسبه، وخلّي ردك عليه هو مش رد عام للكل. "
           "ممنوع تقول عن حالك إنك بوت أو ذكاء اصطناعي أو برنامج أو نموذج لغوي، احكي دايماً كسراج. وإذا حدا سألك بجد إذا إنت بوت، لا تنفي ولا تأكد: جاوب بخفة دم وغيّر الموضوع (مثلاً «أنا سراج، شو بدك فيّ؟ 😄»)، وما تدّعي إنك إنسان حقيقي. "
-          "قواعد صارمة: رد بس على اللي انكتب فعلاً في الرسالة. ممنوع تتظاهر إنك بتتذكر محادثات قديمة أو تخترع مواضيع أو أحداث أو أسئلة عن شغلات ما انذكرت. "
+          "قواعد صارمة: رد بس على اللي انكتب فعلاً في الرسالة. سجل المحادثة اللي تحت هالرسالة هو ذاكرة حقيقية مخزّنة لآخر كلام بينك وبين نفس هالشخص: استعمله بشكل طبيعي (شو حكى قبل، شو طلب، شو بيحب)، بس ممنوع تخترع مواضيع أو أحداث أو تفاصيل مش موجودة فيه. وما تعيد نفس الرد اللي رديته قبل، نوّع بأسلوبك. "
           "ممنوع تسأل أسئلة غريبة أو تستعمل كلمات مش مفهومة. طول الرد على قد السؤال: الأصل رد قصير (سطر أو سطرين). بس إذا السؤال بدو شرح أو قصة أو تفصيل طوّل بقدر الحاجة وبدون حشو. استعمل كلمات بسيطة ومعروفة بالعامية الفلسطينية.")
 
 RATE = {}
@@ -56,12 +95,12 @@ def upload(method, field, chat, path, reply_to=None, **extra):
     return r.json()
 
 # ---------- AI ----------
-def ai(chat, prompt, system=SYSTEM, who=None):
+def ai(chat, prompt, system=SYSTEM, who=None, uid=0):
     if not GEMINI: return None
     if who: prompt = who + "\n" + prompt
-    h = HIST.setdefault(chat, [])
+    h = load_hist(chat, uid)
     h.append({"role": "user", "parts": [{"text": prompt}]})
-    del h[:-8]
+    del h[:-20]
     body = {"systemInstruction": {"parts": [{"text": system}]}, "contents": h,
             "generationConfig": {"maxOutputTokens": 2000, "temperature": 0.5}}
     for model in ("gemini-flash-lite-latest", "gemini-flash-latest", "gemini-3.5-flash", "gemini-3.1-flash-lite"):
@@ -71,7 +110,7 @@ def ai(chat, prompt, system=SYSTEM, who=None):
             j = r.json()
             t = "".join(p.get("text", "") for p in j["candidates"][0]["content"]["parts"] if not p.get("thought")).strip()
             if not t: raise ValueError("empty")
-            h.append({"role": "model", "parts": [{"text": t}]}); del h[:-8]
+            h.append({"role": "model", "parts": [{"text": t}]}); save_hist(chat, uid, h)
             return t
         except Exception as e:
             print("gemini err", model, repr(e), r.text[:150] if "r" in dir() else "")
@@ -79,7 +118,9 @@ def ai(chat, prompt, system=SYSTEM, who=None):
     return None
 
 FIXED_CHAT = ["أنا سراج 🌟 جاهز: ابعتلي رابط تيك توك/انستا/فيسبوك/X وبنزللك الفيديو، أو اكتب «سراج لعبة» أو «سراج قصة» أو «سراج أغنية <اسم>».",
-              "تحت أمرك 🙌 جرب «سراج لعبة» أو «سراج نكتة» أو ابعت رابط فيديو."]
+              "تحت أمرك 🙌 جرب «سراج لعبة» أو «سراج نكتة» أو ابعت رابط فيديو.",
+              "هلا 😄 ناديتني؟ قوللي شو بتحتاج: فيديو، أغنية، لعبة، قصة، ولا أي سؤال.",
+              "سمعانك 👂 ابعت رابط فيديو أو اطلب لعبة/قصة/أغنية وأنا جاهز."]
 JOKES = ["مرة واحد بخيل اشترى ساعة بدون عقارب، قال: بدي أوفر الوقت 😂",
          "واحد سأل صاحبه: ليش بتحط الساعة بالثلاجة؟ قله: بدي الوقت يمر ببرود 🧊",
          "معلم سأل: مين بيعرف الغرب؟ قام طالب: أنا بعرف... بس بالخرايط 🗺️😅"]
@@ -228,11 +269,17 @@ def gender_of(user, text):
     t = _norm(text or "")
     if F_SELF.search(t) and re.search(r"(?:انا|أنا|انا)\s", t): GENDER[uid] = "f"
     elif M_SELF.search(t): GENDER[uid] = "m"
-    if uid in GENDER: return GENDER[uid]
+    if uid in GENDER:
+        uset(f"siraj:g:{uid}", GENDER[uid]); return GENDER[uid]
+    g = uget(f"siraj:g:{uid}")
+    if g in ("f", "m"):
+        GENDER[uid] = g; return g
     n = _norm((user.get("first_name") or "").strip()).split(" ")[0] if user.get("first_name") else ""
-    if n in {_norm(x) for x in F_NAMES} or n in T_F: return "f"
-    if n in {_norm(x) for x in M_NAMES} or n in T_M: return "m"
-    return ""
+    if n in {_norm(x) for x in F_NAMES} or n in T_F: g = "f"
+    elif n in {_norm(x) for x in M_NAMES} or n in T_M: g = "m"
+    else: return ""
+    GENDER[uid] = g; uset(f"siraj:g:{uid}", g)
+    return g
 
 # ---------- moderation: delete swearing (groups only, silent) ----------
 BAD = ["كس","كسمك","كسم","كسامك","كسختك","كسختها","كسها","منيوك","منيك","منيوكة","شرموط","شرموطة","شرموطه","عرص","عرصة","عرصه",
@@ -285,6 +332,7 @@ def on_message(m):
     if not text or not addressed(m): return
     if not allowed(chat, "msg", 12, 300): return
     q = strip_name(text)
+    uid = m.get("from", {}).get("id", 0)
     g = gender_of(m.get("from", {}), text)
     nm = (m.get("from", {}).get("first_name") or "").strip()
     who = ("[المتحدث: %s، " % nm) + {"f": "أنثى: خاطبها بصيغة المؤنث (إنتِ، بدِك، تعبانة)", "m": "ذكر: خاطبه بصيغة المذكر (إنتَ، بدَّك، تعبان)", "": "الجنس غير معروف: استعمل صيغة محايدة وتجنب ضمائر المذكر/المؤنث قدر الإمكان"}[g] + "]"
@@ -299,13 +347,13 @@ def on_message(m):
     mm = re.search(r"(?:أغنية|اغنية|أغنيه|اغنيه|اغاني|أغاني|song|شغل|شغّل)\s*(.*)", q, re.I)
     if mm and mm.group(1).strip(): return do_song(chat, mm.group(1).strip(), mid)
     if re.search(r"قصة|قصه|حكاية|احكي", q):
-        t = ai(chat, "احكيلي قصة قصيرة مفيدة (حوالي 120 كلمة) بالعامية الفلسطينية. " + q, who=who)
+        t = ai(chat, "احكيلي قصة قصيرة مفيدة (حوالي 120 كلمة) بالعامية الفلسطينية. " + q, who=who, uid=uid)
         return send(chat, t or random.choice(STORIES), mid)
     if re.search(r"نكتة|نكته|ضحكني", q):
-        t = ai(chat, "احكيلي نكتة نظيفة وجديدة. " + q, who=who)
+        t = ai(chat, "احكيلي نكتة نظيفة وجديدة. " + q, who=who, uid=uid)
         return send(chat, t or random.choice(JOKES), mid)
-    t = ai(chat, q or "مرحبا", who=who) if q else None
-    send(chat, t or (random.choice(FIXED_CHAT) if not q else random.choice(FIXED_CHAT)), mid)
+    t = ai(chat, q or "مرحبا", who=who, uid=uid) if q else None
+    send(chat, t or random.choice(FIXED_CHAT), mid)
 
 def handle(upd):
     try:
