@@ -198,8 +198,8 @@ def strip_name(text):
 
 def addressed(m):
     if m["chat"]["type"] == "private": return True
-    t = (m.get("text") or m.get("caption") or "")
-    if any(w in t.lower() for w in [x.lower() for x in NAME_WORDS]) or ("@" + BOT_USERNAME).lower() in t.lower(): return True
+    t = (m.get("text") or m.get("caption") or "").lower()
+    if any(w.lower() in t for w in NAME_WORDS) or ("@" + BOT_USERNAME).lower() in t: return True
     rp = m.get("reply_to_message")
     return bool(rp and rp.get("from", {}).get("id") == BOT_ID)
 
@@ -211,8 +211,53 @@ WELCOME = ("أهلين، أنا سراج 🌟\n"
 def welcome(chat):
     send(chat, WELCOME, markup=kb([[{"text": "➕ أضفني لجروبك", "url": f"https://t.me/{BOT_USERNAME}?startgroup=true"}]]))
 
+# ---------- moderation: delete swearing (groups only, silent) ----------
+BAD = ["كس","كسمك","كسم","كسامك","كسختك","كسختها","كسها","منيوك","منيك","منيوكة","شرموط","شرموطة","شرموطه","عرص","عرصة","عرصه",
+       "قحبة","قحبه","متناك","متناكة","نيك","نيكك","خول","زب","زبي","زبك","طيز","طيزك","ابن الشرموطة","ابن القحبة","يلعن ابوك","يلعن امك","يلعن دينك","يلعن ربك","كسمين","عاهرة","عاهره"]
+BAD_EN = ["fuck","fucking","fucker","motherfucker","bitch","shit","dick","pussy","asshole","whore","slut"]
+def _norm(t):
+    t = re.sub(r"[\u064B-\u065F\u0670\u0640]", "", t)
+    t = t.replace("أ","ا").replace("إ","ا").replace("آ","ا").replace("ى","ي")
+    t = re.sub(r"(.)\1{2,}", r"\1\1", t)
+    return t.lower()
+_AR = r"\u0621-\u064A"
+BAD_RE = re.compile(r"(?<![" + _AR + r"])(?:ي|يا)?(?:" + "|".join(re.escape(_norm(w)) for w in sorted(BAD, key=len, reverse=True)) + r")(?![" + _AR + r"])")
+BAD_EN_RE = re.compile(r"(?<![a-z])(?:" + "|".join(BAD_EN) + r")(?![a-z])")
+def is_profane(text):
+    n = _norm(text)
+    return bool(BAD_RE.search(n) or BAD_EN_RE.search(n))
+
+def moderate(m):
+    t = m.get("text") or m.get("caption") or ""
+    if t and is_profane(t):
+        tg("deleteMessage", chat_id=m["chat"]["id"], message_id=m["message_id"])
+        return True
+    return False
+
+JOINED = {}
+INTRO = ("هلا فيكم 👋 أنا سراج.\n"
+         "ارفعوني مشرف مع صلاحية حذف الرسائل عشان أشتغل صح.\n\n"
+         "كيف تناديوني؟ اكتبوا «سراج» أو @{u} أو ردوا على رسائلي. جربوا:\n"
+         "• سراج لعبة\n• سراج قصة\n• سراج أغنية <اسم>\n• أو ابعتوا رابط فيديو (تيك توك/انستا/فيسبوك/X)\n\n"
+         "وبحذف الشتايم عشان يضل الجو نظيف 🧹")
+def intro(chat):
+    now = time.time()
+    if now - JOINED.get(chat, 0) < 120: return
+    JOINED[chat] = now
+    send(chat, INTRO.format(u=BOT_USERNAME))
+
+def on_member(cmu):
+    c = cmu["chat"]
+    if c["type"] not in ("group", "supergroup"): return
+    old = cmu.get("old_chat_member", {}).get("status"); new = cmu.get("new_chat_member", {}).get("status")
+    if old in ("left", "kicked", None) and new in ("member", "administrator"):
+        intro(c["id"])
+
 def on_message(m):
     chat = m["chat"]["id"]; mid = m["message_id"]
+    if m["chat"]["type"] in ("group", "supergroup"):
+        if any(u.get("id") == BOT_ID for u in m.get("new_chat_members", [])): return intro(chat)
+        if moderate(m): return
     text = m.get("text") or m.get("caption") or ""
     if not text or not addressed(m): return
     if not allowed(chat, "msg", 12, 300): return
@@ -241,6 +286,7 @@ def handle(upd):
     try:
         if "message" in upd: on_message(upd["message"])
         elif "callback_query" in upd: on_callback(upd["callback_query"])
+        elif "my_chat_member" in upd: on_member(upd["my_chat_member"])
     except Exception as e:
         print("handle err", repr(e))
 
@@ -261,5 +307,5 @@ if __name__ == "__main__":
     me = tg("getMe")["result"]; BOT_USERNAME = me["username"]; BOT_ID = me["id"]
     host = os.environ.get("RENDER_EXTERNAL_URL")
     if host:
-        print(tg("setWebhook", url=f"{host}/hook/{SECRET}", allowed_updates=["message", "callback_query"], drop_pending_updates=False))
+        print(tg("setWebhook", url=f"{host}/hook/{SECRET}", allowed_updates=["message", "callback_query", "my_chat_member"], drop_pending_updates=False))
     ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", 10000))), H).serve_forever()
