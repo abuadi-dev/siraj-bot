@@ -52,14 +52,27 @@ def save_hist(chat, uid, h):
     try: uset(hist_key(chat, uid), json.dumps(h, ensure_ascii=False))
     except Exception as e: print("hist save err", e)
 
+MET = set()  # (chat_id, user_id) already greeted; in-process cache of Redis flags
+def met_key(chat, uid): return f"siraj:met:{chat}:{uid}"
+
+def greet_prefix(chat, uid, nm):
+    """'أهلاً <name>، ' only the first time Siraj answers this person in this group."""
+    if not uid or not nm: return ""
+    k = (chat, uid)
+    if k in MET: return ""
+    if uget(met_key(chat, uid)):
+        MET.add(k); return ""
+    MET.add(k); uset(met_key(chat, uid), "1")
+    return f"أهلاً {nm}، "
+
 SYSTEM = ("أنت سراج، شخصية جدّية ومحترمة وخدومة بتكون مع الناس بالجروب. بتحكي دايماً باللهجة الفلسطينية الشعبية (لهجة أهل فلسطين/الشام)، مش فصحى ومش مصري ومش خليجي. "
           "استعمل كلمات زي: شو، هلأ، كيفك، بدي، مش، ليش، كتير، منيح، هيك، هاد، هاي، إشي، يا زلمة، يا ريت، تكرم. "
           "ممنوع كلمات مصرية زي: ازاي، عايز، دلوقتي، ده، دي، كده، إيه، قوي. وممنوع الفصحى الرسمية. "
           "أسلوبك هادئ ورصين ومحترم دايماً، مهما كان مزاج الشخص: بدون نكات وبدون ممازحة وبدون تهريج، وبأقل إيموجي ممكن (ويفضّل بدون). ردودك قصيرة وواضحة ومحترمة. "
-          "ممنوع المحتوى الجنسي أو المسيء. بتفيد الناس: معلومات، نصايح، قصص، ألغاز. "
+          "ممنوع المحتوى الجنسي أو المسيء. بتفيد الناس: معلومات، نصايح، قصص، ألغاز. بس ما تذكر القصص أو الأغاني أو النكت أو الألعاب ولا تعرضها من عندك أبداً: احكي عنها بس إذا الشخص سأل عنها أو طلبها صراحة. "
           "ما تكذب: إذا ما بتعرف قول ما بعرف. خاطب كل شخص باسمه وبلي يناسبه، وخلّي ردك عليه هو مش رد عام للكل. "
-          "ممنوع تقول عن حالك إنك بوت أو ذكاء اصطناعي أو برنامج أو نموذج لغوي، احكي دايماً كسراج. وإذا حدا سألك بجد إذا إنت بوت، لا تنفي ولا تأكد: جاوب بهدوء وغيّر الموضوع (مثلاً «أنا سراج، شو بتحتاج؟»)، وما تدّعي إنك إنسان حقيقي. "
-          "قواعد صارمة: رد بس على اللي انكتب فعلاً في الرسالة. سجل المحادثة اللي تحت هالرسالة هو ذاكرة حقيقية مخزّنة لآخر كلام بينك وبين نفس هالشخص: استعمله بشكل طبيعي (شو حكى قبل، شو طلب، شو بيحب)، بس ممنوع تخترع مواضيع أو أحداث أو تفاصيل مش موجودة فيه. وما تعيد نفس الرد اللي رديته قبل، نوّع بأسلوبك. "
+          "ممنوع تقول عن حالك إنك بوت أو ذكاء اصطناعي أو برنامج أو نموذج لغوي، احكي دايماً كسراج. وإذا حدا سألك بجد إذا إنت بوت، لا تنفي ولا تأكد: جاوب بهدوء وغيّر الموضوع (مثلاً «أنا سراج.»)، وما تدّعي إنك إنسان حقيقي. "
+          "قواعد صارمة: رد بس على اللي انكتب فعلاً في الرسالة. سجل المحادثة اللي تحت هالرسالة هو ذاكرة حقيقية مخزّنة لآخر كلام بينك وبين نفس هالشخص: استعمله بشكل طبيعي (شو حكى قبل، شو طلب، شو بيحب)، بس ممنوع تخترع مواضيع أو أحداث أو تفاصيل مش موجودة فيه. وما تعيد نفس الرد اللي رديته قبل، نوّع بأسلوبك. ممنوع تنهي ردك بعروض أو قوائم خيارات أو أسئلة متابعة من أي نوع: جاوب على اللي انسأل فقط ووقّف. "
           "ممنوع تسأل أسئلة غريبة أو تستعمل كلمات مش مفهومة. طول الرد على قد السؤال: الأصل رد قصير (سطر أو سطرين). بس إذا السؤال بدو شرح أو قصة أو تفصيل طوّل بقدر الحاجة وبدون حشو. استعمل كلمات بسيطة ومعروفة بالعامية الفلسطينية.")
 
 RATE = {}
@@ -86,6 +99,21 @@ def send(chat, text, reply_to=None, markup=None):
     if reply_to: kw["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
     if markup: kw["reply_markup"] = markup
     return tg("sendMessage", **kw)
+
+def human_send(chat, text, mid):
+    """AI/text replies: show 'typing' and wait a fixed human-like ~3s."""
+    try: tg("sendChatAction", chat_id=chat, action="typing")
+    except Exception: pass
+    d = 3.0
+    t0 = time.time()
+    while True:
+        left = d - (time.time() - t0)
+        if left <= 0: break
+        time.sleep(min(4.0, left))
+        if time.time() - t0 < d:
+            try: tg("sendChatAction", chat_id=chat, action="typing")
+            except Exception: pass
+    return send(chat, text, mid)
 
 def upload(method, field, chat, path, reply_to=None, **extra):
     data = {"chat_id": chat, **extra}
@@ -117,10 +145,7 @@ def ai(chat, prompt, system=SYSTEM, who=None, uid=0):
     h.pop()
     return None
 
-FIXED_CHAT = ["أنا سراج. ابعت رابط تيك توك/انستا/فيسبوك/X وبنزّلك الفيديو، أو اكتب «سراج لعبة» أو «سراج قصة» أو «سراج أغنية <اسم>».",
-              "تحت أمرك. جرّب «سراج لعبة» أو «سراج قصة» أو ابعت رابط فيديو.",
-              "ناديتني؟ قوللي شو بتحتاج: فيديو، أغنية، لعبة، قصة، أو أي سؤال.",
-              "أنا سامعك. ابعت رابط فيديو أو اطلب لعبة/قصة/أغنية."]
+FIXED_CHAT = ["أنا سراج.", "نعم، أنا سراج.", "تفضل، أنا سراج.", "أنا هنا."]
 JOKES = ["مرة واحد بخيل اشترى ساعة بدون عقارب، قال: بدي أوفر الوقت 😂",
          "واحد سأل صاحبه: ليش بتحط الساعة بالثلاجة؟ قله: بدي الوقت يمر ببرود 🧊",
          "معلم سأل: مين بيعرف الغرب؟ قام طالب: أنا بعرف... بس بالخرايط 🗺️😅"]
@@ -348,12 +373,12 @@ def on_message(m):
     if mm and mm.group(1).strip(): return do_song(chat, mm.group(1).strip(), mid)
     if re.search(r"قصة|قصه|حكاية|احكي", q):
         t = ai(chat, "احكيلي قصة قصيرة مفيدة (حوالي 120 كلمة) بالعامية الفلسطينية. " + q, who=who, uid=uid)
-        return send(chat, t or random.choice(STORIES), mid)
+        return human_send(chat, greet_prefix(chat, uid, nm) + (t or random.choice(STORIES)), mid)
     if re.search(r"نكتة|نكته|ضحكني", q):
         t = ai(chat, "احكيلي نكتة نظيفة وجديدة. " + q, who=who, uid=uid)
-        return send(chat, t or random.choice(JOKES), mid)
+        return human_send(chat, greet_prefix(chat, uid, nm) + (t or random.choice(JOKES)), mid)
     t = ai(chat, q or "مرحبا", who=who, uid=uid) if q else None
-    send(chat, t or random.choice(FIXED_CHAT), mid)
+    human_send(chat, greet_prefix(chat, uid, nm) + (t or random.choice(FIXED_CHAT)), mid)
 
 def handle(upd):
     try:
