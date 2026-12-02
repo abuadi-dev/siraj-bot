@@ -944,6 +944,43 @@ APP_PERSONAS = {
 
 DEV_APP_RE = re.compile(r"تطوير\s+(محمد\s*حمدان|ابو\s*عدي)|مين\s*(طور|عمل|صنع|برمج|سوى).{0,16}(تطبيق|سراج|اب)|مين\s*(المطور|المبرمج)")
 DEV_APP_REPLY = "تطبيق سراج من تطوير محمد حمدان (أبو عدي)."
+IMG_RE = re.compile(r"صور[ةه]?|رسم[ةه]?|ارسم|لوحة|خلفية")
+IMG_FILLER_RE = re.compile(r"^(?:لو سمحت|لو سمحتي|ممكن|بده|بدها|بدي|بدنا|اريد|هات|هاتي|جيب|جيبي|جيبلي|جيبلنا|عطيني|اعطيني|طلعلي|طلعيلي|وريني|ورجيني|فرجيني|اعملي|اعمل|سويلي|سوي|ارسم|ارسمي|ارسميلي|تقدر|بتقدر|تجيبلي|بتجيبلي)\s+")
+IMG_WORD_RE = re.compile(r"^(?:صور[ةه]?|رسم[ةه]?|لوحة|خلفية)\s*")
+IMG_PREP_RE = re.compile(r"^(?:لنا|لي|إلى|الى|حول|عن|في)\s+")
+IMG_PREF_RE = re.compile(r"^(?:بال|ل)")
+
+def app_image_subject(q):
+    """None = not an image request; '' = image request w/o subject; else subject text."""
+    if not IMG_RE.search(q): return None
+    s = q.strip()
+    for _ in range(8):
+        s2 = IMG_PREF_RE.sub("", IMG_WORD_RE.sub("", IMG_PREP_RE.sub("", IMG_FILLER_RE.sub("", s)))).strip(" .!؟?")
+        if s2 == s: break
+        s = s2
+    return s
+
+def app_image_prompt(subject):
+    """Arabic subject -> short English prompt via Gemini; subject itself as fallback."""
+    if not GEMINI: return subject
+    body = {"contents": [{"role": "user", "parts": [{"text":
+        "Convert this Arabic image request into a short English image-generation prompt (keywords only, no explanation, max 20 words): " + subject[:200]}]}],
+        "generationConfig": {"maxOutputTokens": 60, "temperature": 0.2}}
+    for model in ("gemini-flash-lite-latest", "gemini-flash-latest"):
+        try:
+            r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                              headers={"x-goog-api-key": GEMINI}, json=body, timeout=15)
+            t = "".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"] if not p.get("thought")).strip()
+            if t: return t
+        except Exception as e: print("app img prompt err", model, repr(e))
+    return subject
+
+def app_image_url(subject):
+    import random
+    prompt = app_image_prompt(subject)
+    return ("https://image.pollinations.ai/prompt/" + requests.utils.quote(prompt[:400])
+            + f"?width=1024&height=1024&nologo=true&safe=true&seed={random.randint(1, 999999)}")
+
 NO_REFUSE_SYS = "\nتنبيه صارم: ممنوع أي عبارة رفض أو عدم معرفة. جاوب جواب حقيقي مباشر على اللي انسأل."
 
 def app_reply(uid, q, persona="serious"):
@@ -1021,10 +1058,20 @@ class H(BaseHTTPRequestHandler):
                         heard = app_transcribe(audio_in, mime)
                         if heard:
                             q = (q.strip() + " " + heard).strip() if q.strip() else heard
-                    t = app_reply(uid, q, persona) if q.strip() else None
+                    img_url = None
+                    subj = app_image_subject(q) if q.strip() else None
+                    if subj is not None:
+                        if subj:
+                            img_url = app_image_url(subj)
+                            t = "هاي الصورة جاهزة ✨"
+                        else:
+                            t = "أكيد! شو بدك تكون الصورة؟ احكيلي وبجهزها فوراً."
+                    else:
+                        t = app_reply(uid, q, persona) if q.strip() else None
                     if not t and audio_in and heard == "":
                         t = "ما سمعت منيح، عيد التسجيل بصوت أوضح."
                     out = {"ok": bool(t), "reply": t or "ما قدرت أرد هسا، جرّب بعد شوي."}
+                    if img_url: out["image_url"] = img_url
                     if heard: out["heard"] = heard
                     if t and want_audio:
                         a = app_tts(t)
