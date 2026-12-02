@@ -979,7 +979,20 @@ def app_image_url(subject):
     import random
     prompt = app_image_prompt(subject)
     return ("https://image.pollinations.ai/prompt/" + requests.utils.quote(prompt[:400])
-            + f"?width=1024&height=1024&nologo=true&safe=true&seed={random.randint(1, 999999)}")
+            + f"?width=768&height=768&nologo=true&safe=true&seed={random.randint(1, 999999)}")
+
+LAST_IMG = {}
+IMG_FAIL_RE = re.compile(r"مفتح|ما فتح|مش فاتح|ما اشتغل|مش ظاهر|ما ظهر|ما طلع|مش طالع|ما بان|مش راضي|فشل|ما حمل|مش عم يحمل|عيد الصورة|ثاني|مرة تانية|غيرها|غيّرها")
+
+def app_image_fetch(url):
+    """Fetch the generated image on the server so the phone only talks to us. -> base64 jpeg or None"""
+    for _ in range(2):
+        try:
+            r = requests.get(url, timeout=50)
+            if r.status_code == 200 and len(r.content) > 2000 and r.headers.get("content-type", "").startswith("image"):
+                return base64.b64encode(r.content).decode("ascii")
+        except Exception as e: print("app img fetch err", repr(e)[:80])
+    return None
 
 NO_REFUSE_SYS = "\nتنبيه صارم: ممنوع أي عبارة رفض أو عدم معرفة. جاوب جواب حقيقي مباشر على اللي انسأل."
 
@@ -1067,6 +1080,11 @@ class H(BaseHTTPRequestHandler):
                             q = (q.strip() + " " + heard).strip() if q.strip() else heard
                     img_url = None
                     subj = app_image_subject(q) if q.strip() else None
+                    if subj is None and q.strip() and uid in LAST_IMG and len(q) < 60 and IMG_FAIL_RE.search(q):
+                        subj = LAST_IMG[uid]  # user says the image did not open: regenerate it
+                    if subj:
+                        LAST_IMG[uid] = subj
+                        if len(LAST_IMG) > 500: LAST_IMG.pop(next(iter(LAST_IMG)))
                     if subj is not None:
                         if subj:
                             img_url = app_image_url(subj)
@@ -1078,7 +1096,10 @@ class H(BaseHTTPRequestHandler):
                     if not t and audio_in and heard == "":
                         t = "ما سمعت منيح، عيد التسجيل بصوت أوضح."
                     out = {"ok": bool(t), "reply": t or "ما قدرت أرد هسا، جرّب بعد شوي."}
-                    if img_url: out["image_url"] = img_url
+                    if img_url:
+                        out["image_url"] = img_url
+                        ib = app_image_fetch(img_url)
+                        if ib: out["image_b64"] = ib
                     if heard: out["heard"] = heard
                     if t and want_audio:
                         a = app_tts(t)
