@@ -292,6 +292,7 @@ def upload(method, field, chat, path, reply_to=None, **extra):
     return r.json()
 
 # ---------- AI ----------
+MODEL_COOL = {}
 def ai(chat, prompt, system=SYSTEM, who=None, uid=0, strong=False):
     if not GEMINI: return None
     if who: prompt = who + "\n" + prompt
@@ -300,18 +301,31 @@ def ai(chat, prompt, system=SYSTEM, who=None, uid=0, strong=False):
     del h[:-20]
     body = {"systemInstruction": {"parts": [{"text": system}]}, "contents": h,
             "generationConfig": {"maxOutputTokens": 2000, "temperature": 0.5}}
-    models = ("gemini-flash-latest", "gemini-flash-lite-latest", "gemini-3.5-flash", "gemini-3.1-flash-lite") if strong else ("gemini-flash-lite-latest", "gemini-flash-latest", "gemini-3.5-flash", "gemini-3.1-flash-lite")
-    for model in models:
-        try:
-            r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                              headers={"x-goog-api-key": GEMINI}, json=body, timeout=20)
-            j = r.json()
-            t = "".join(p.get("text", "") for p in j["candidates"][0]["content"]["parts"] if not p.get("thought")).strip()
-            if not t: raise ValueError("empty")
-            h.append({"role": "model", "parts": [{"text": t}]}); save_hist(chat, uid, h)
-            return t
-        except Exception as e:
-            print("gemini err", model, repr(e), r.text[:150] if "r" in dir() else "")
+    models = ("gemini-flash-latest", "gemini-flash-lite-latest", "gemini-3-flash-preview", "gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash") if strong else ("gemini-flash-lite-latest", "gemini-flash-latest", "gemini-3-flash-preview", "gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash")
+    t_end = time.time() + 45
+    for rnd in range(3):  # never give up after one pass: free quota is per model and per minute
+        tried = 0
+        for model in models:
+            if MODEL_COOL.get(model, 0) > time.time(): continue
+            if time.time() > t_end: break
+            tried += 1
+            j = {}
+            try:
+                r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                                  headers={"x-goog-api-key": GEMINI}, json=body, timeout=15)
+                j = r.json()
+                t = "".join(p.get("text", "") for p in j["candidates"][0]["content"]["parts"] if not p.get("thought")).strip()
+                if not t: raise ValueError("empty")
+                h.append({"role": "model", "parts": [{"text": t}]}); save_hist(chat, uid, h)
+                return t
+            except Exception as e:
+                code = None
+                try: code = j.get("error", {}).get("code")
+                except Exception: pass
+                if code in (429, 404): MODEL_COOL[model] = time.time() + (60 if code == 429 else 3600)
+                print("gemini err", model, code, repr(e)[:80])
+        if time.time() > t_end: break
+        time.sleep(3 if tried else 8)
     h.pop()
     return None
 
@@ -365,6 +379,7 @@ def news_reply(q, ghint=""):
             print("news ai err", model, repr(e))
     return "\n".join(t for t, d in items[:3])
 
+BUSY_MSG = "في ضغط عليّ هسا، أعد سؤالك بعد لحظة وبجاوبك."
 FIXED_CHAT = ["أنا سراج.", "نعم، أنا سراج.", "تفضل، أنا سراج.", "أنا هنا."]
 
 # common slips when addressing a female (checked on normalized text)
@@ -861,8 +876,9 @@ def on_message(m):
             t = re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]", "", t).strip()
             return human_send(chat, kas(t) if g == "f" else masc(t), mid)
         except Exception as e: print("news err", repr(e))
+    print("q", chat, (q or "")[:60].replace("\n", " "))  # short debug trace (Render logs rotate)
     t = ai_reply(chat, q or "مرحبا", who=who, uid=uid, fem=(g == "f")) if q else None
-    out = finalize_reply(chat, uid, nm, t or random.choice(FIXED_CHAT), first, place_ok)
+    out = finalize_reply(chat, uid, nm, t or (random.choice(FIXED_CHAT) if not q else BUSY_MSG), first, place_ok)
     human_send(chat, kas(out) if g == "f" else masc(out), mid)
 
 SEEN = {}; INFLIGHT = set(); SHUTTING = False
