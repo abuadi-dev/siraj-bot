@@ -944,9 +944,10 @@ APP_PERSONAS = {
 
 DEV_APP_RE = re.compile(r"تطوير\s+(محمد\s*حمدان|ابو\s*عدي)|مين\s*(طور|عمل|صنع|برمج|سوى).{0,16}(تطبيق|سراج|اب)|مين\s*(المطور|المبرمج)")
 DEV_APP_REPLY = "تطبيق سراج من تطوير محمد حمدان (أبو عدي)."
-IMG_RE = re.compile(r"صور[ةه]?|رسم[ةه]?|ارسم|لوحة|خلفية")
-IMG_FILLER_RE = re.compile(r"^(?:لو سمحت|لو سمحتي|ممكن|بده|بدها|بدي|بدنا|اريد|هات|هاتي|جيب|جيبي|جيبلي|جيبلنا|عطيني|اعطيني|طلعلي|طلعيلي|وريني|ورجيني|فرجيني|اعملي|اعمل|سويلي|سوي|ارسم|ارسمي|ارسميلي|تقدر|بتقدر|تجيبلي|بتجيبلي)\s+")
-IMG_WORD_RE = re.compile(r"^(?:صور[ةه]?|رسم[ةه]?|لوحة|خلفية)\s*")
+IMG_RE = re.compile(r"صور[ةه]?|رسم[ةه]?|ارسم|لوحة|خلفية|تصميم|صمم|لوجو|شعار|بوستر|بانر|\blogo\b|\bposter\b")
+DESIGN_RE = re.compile(r"تصميم|صمم|لوجو|شعار|بوستر|بانر|\blogo\b|\bposter\b|انفوجراف")
+IMG_FILLER_RE = re.compile(r"^(?:لو سمحت|لو سمحتي|ممكن|بده|بدها|بدي|بدنا|اريد|هات|هاتي|جيب|جيبي|جيبلي|جيبلنا|عطيني|اعطيني|طلعلي|طلعيلي|وريني|ورجيني|فرجيني|اعملي|اعمل|سويلي|سوي|ارسم|ارسمي|ارسميلي|صمم|صممي|صمملي|تقدر|بتقدر|تجيبلي|بتجيبلي)\s+")
+IMG_WORD_RE = re.compile(r"^(?:صور[ةه]?|رسم[ةه]?|لوحة|خلفية|تصميم|لوجو|شعار|بوستر|بانر)\s*")
 IMG_PREP_RE = re.compile(r"^(?:لنا|لي|إلى|الى|حول|عن|في)\s+")
 IMG_PREF_RE = re.compile(r"^(?:بال|ل)")
 
@@ -975,14 +976,15 @@ def app_image_prompt(subject):
         except Exception as e: print("app img prompt err", model, repr(e))
     return subject
 
-def app_image_url(subject):
+def app_image_url(subject, design=False):
     import random
     prompt = app_image_prompt(subject)
+    if design: prompt = "professional graphic design, clean modern vector layout, bold typography, " + prompt
     return ("https://image.pollinations.ai/prompt/" + requests.utils.quote(prompt[:400])
             + f"?width=768&height=768&nologo=true&safe=true&seed={random.randint(1, 999999)}")
 
 LAST_IMG = {}
-IMG_FAIL_RE = re.compile(r"مفتح|ما فتح|مش فاتح|ما اشتغل|مش ظاهر|ما ظهر|ما طلع|مش طالع|ما بان|مش راضي|فشل|ما حمل|مش عم يحمل|عيد الصورة|مرة تانية|غيرها|غيّرها")
+IMG_FAIL_RE = re.compile(r"وينها|وينه|وين الصور|وين صورت|ما شفت|مش شايف|ما شايف|مفتح|ما فتح|مش فاتح|ما اشتغل|مش ظاهر|ما ظهر|ما طلع|مش طالع|ما بان|مش راضي|فشل|ما حمل|مش عم يحمل|عيد الصورة|مرة تانية|غيرها|غيّرها")
 
 IMG_TOK = {}      # token -> pollinations url
 IMG_BYTES = {}    # token -> (content_type, bytes)
@@ -1122,7 +1124,7 @@ class H(BaseHTTPRequestHandler):
                         if len(LAST_IMG) > 500: LAST_IMG.pop(next(iter(LAST_IMG)))
                     if subj is not None:
                         if subj:
-                            img_url = app_image_url(subj)
+                            img_url = app_image_url(subj, bool(DESIGN_RE.search(q)))
                             t = "هاي الصورة جاهزة ✨"
                         else:
                             t = "أكيد! شو بدك تكون الصورة؟ احكيلي وبجهزها فوراً."
