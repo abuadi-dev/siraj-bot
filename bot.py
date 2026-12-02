@@ -1,4 +1,4 @@
-import os, re, json, time, random, tempfile, threading, glob, signal
+import os, re, json, time, random, tempfile, threading, glob, signal, base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import requests, sys
 try: sys.stdout.reconfigure(line_buffering=True)
@@ -927,17 +927,67 @@ def _handle(upd):
 
 
 # ---------- Siraj Android app endpoint ----------
-def app_reply(uid, q):
-    if GAMEREQ_RE.search(_norm(q)) or GAMEREQ_RE.search(q):
-        return "هاي الخدمة مش متوفرة."
+APP_WHO = "[المتحدث: الجنس غير معروف: خاطبه بصيغة المذكر افتراضياً (إنتَ، بدّك، عندك) وبدون أي ألقاب قرابة، ولا تستعمل المؤنث نهائياً. اسم المتحدث غير معروف: ممنوع تخمّن أو تخترع اسم، ولا تنادِه بأي اسم]"
+
+APP_SYSTEM = ("أنت سراج، مساعد داخل تطبيق أندرويد اسمه سراج، بتحكي مع المستخدم واحد لواحد. بتحكي دائماً بالعربية البسيطة القريبة من الفصحى المبسطة مع لمسات غزاوية خفيفة (إيش، هسا، دغري، منيح، يا زلمة) بدون مبالغة وبدون تقليد، وممنوع الكشكشة: دايماً «ك» العادية (يسلمك، عندك، بدك) مش «كي». ممنوع الإيموجي نهائياً. بتحكي عن حالك بصيغة الذكر وبتخاطب المستخدم بصيغة المذكر إلا إذا حكى صراحة إنه أنثى فتستعمل المؤنث بدون كشكشة. "
+              "جاوب دايماً على كل سؤال جواب حقيقي مباشر: معلومات، نصايح، نكات، قصص، ألغاز، أغاني، أفكار، تفسيرات، أي موضوع بيطلبه. ممنوع نهائياً تقول «هاي الخدمة مش متوفرة» أو أي عبارة رفض أو تهرب، وممنوع ترد بعبارة فاضية ما فيها جواب. إذا ما بتعرف تفاصيل مؤكدة (أرقام أو مواعيد أو أسماء جهات) اذكر الإرشاد العام المفيد وانصح بالمصدر الرسمي بدل الرفض. "
+              "إذا سألك عن نفسك (من وين إنت، وين ساكن، مين إنت، شو قصتك) جاوب ببساطة وذكاء إنك سراج، مساعد داخل التطبيق، وما تدّعي إنك إنسان ولا تخترع مدينة أو عنوان أو عيلة، وبنفس الوقت ممنوع تتهرب بعبارة فاضية زي «أمرك» أو «أبشر». وإذا حدا سألك بجد إذا إنت بوت أو ذكاء اصطناعي، لا تنفي ولا تأكد: جاوب بهدوء «أنا سراج.» وغيّر الموضوع. "
+              "ما تخترع حقائق مؤكدة (أرقام وتواريخ وأخبار)، وبأسئلة التخمين والرأي خمّن بثقة بجملة قصيرة واقعية وممنوع «ما بعرف». ممنوع السياسة والشتايم والمحتوى الجنسي أو المسيء، وإذا حدا غلط عليك رد بهدوء رصين بدون غلط. "
+              "طول الرد على قد السؤال: قصير للسؤال القصير (سطر أو سطرين)، وأطول بقدر الحاجة لما يطلب شرح أو قصة أو تفصيل. ممنوع تنهي ردك بعروض أو قوائم خيارات أو أسئلة متابعة، وممنوع عبارات الختام الزائدة زي «بالخدمة» أو «إذا احتجت أي إشي». ")
+
+APP_PERSONAS = {
+    "serious": "",
+    "funny": "أسلوبك بهالمحادثة: ظريف وخفيف دم، بتحب النكتة والتعليق المضحك، واحكي نكات لما يطلب أو لما يناسب، بس بدون إيموجي وبدون ابتذال وبدون ما تفقد الاحترام.",
+    "nice": "أسلوبك بهالمحادثة: لطيف وحنون، كلماتك دافية ومشجعة وبتخلي الشخص يحس إنه مسموع ومهم، بس بدون مبالغة ولا تملّق وبدون إيموجي.",
+    "educational": "أسلوبك بهالمحادثة: تعليمي، بيّن المعلومة خطوة خطوة وبأسلوب مبسط، وضيف مثال عملي لما يناسب، وشجّع الفضول بدون وعظ.",
+}
+
+DEV_APP_RE = re.compile(r"تطوير\s+(محمد\s*حمدان|ابو\s*عدي)|مين\s*(طور|عمل|صنع|برمج|سوى).{0,16}(تطبيق|سراج|اب)|مين\s*(المطور|المبرمج)")
+DEV_APP_REPLY = "تطبيق سراج من تطوير محمد حمدان (أبو عدي)."
+NO_REFUSE_SYS = "\nتنبيه صارم: ممنوع أي عبارة رفض أو عدم معرفة. جاوب جواب حقيقي مباشر على اللي انسأل."
+
+def app_reply(uid, q, persona="serious"):
+    if DEV_APP_RE.search(_norm(q)) or DEV_APP_RE.search(q):
+        return DEV_APP_REPLY
     chat = "app:" + uid
+    add = APP_PERSONAS.get(persona, "")
     if NEWS_RE.search(q):
         try: t = news_reply(q)
         except Exception: t = None
-    else:
-        t = ai_reply(chat, q, who="[المتحدث: الجنس غير معروف: خاطبه بصيغة المذكر افتراضياً (إنتَ، بدّك، عندك) وبدون أي ألقاب قرابة، ولا تستعمل المؤنث نهائياً. اسم المتحدث غير معروف: ممنوع تخمّن أو تخترع اسم، ولا تنادِه بأي اسم]", uid=0)
+        return masc(clean_reply(t, False, place_ok=True)) if t else None
+    t = ai(chat, q, system=APP_SYSTEM + add, who=APP_WHO, uid=0, strong=True)
+    if t and REFUSE_RE.search(t):
+        t2 = ai(chat, q, system=APP_SYSTEM + add + NO_REFUSE_SYS, who=APP_WHO, uid=0, strong=True)
+        if t2 and not REFUSE_RE.search(t2): t = t2
     if not t: return None
-    return masc(clean_reply(t, False))
+    return masc(clean_reply(t, False, place_ok=True))
+
+def app_transcribe(b64, mime):
+    """Voice message -> Arabic transcript via Gemini audio. '' = silence, None = error."""
+    if not GEMINI: return None
+    body = {"contents": [{"role": "user", "parts": [
+        {"text": "انسخ الكلام اللي بالتسجيل الصوتي حرفياً بالعربية بدون ترجمة وبدون أي تعليق أو شرح. إذا ما في كلام واضح أبداً جاوب بكلمة وحدة: صمت."},
+        {"inline_data": {"mime_type": mime, "data": b64}}]}],
+        "generationConfig": {"maxOutputTokens": 400, "temperature": 0.1}}
+    for model in ("gemini-flash-latest", "gemini-flash-lite-latest"):
+        try:
+            r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                              headers={"x-goog-api-key": GEMINI}, json=body, timeout=30)
+            t = "".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"] if not p.get("thought")).strip()
+            if t == "صمت": return ""
+            if t: return t
+        except Exception as e: print("app stt err", model, repr(e))
+    return None
+
+def app_tts(text):
+    """Free TTS via Pollinations (no key, best effort). Returns base64 mp3 or None."""
+    try:
+        u = "https://text.pollinations.ai/" + requests.utils.quote(text[:600]) + "?model=openai-audio&voice=nova"
+        r = requests.get(u, timeout=40)
+        if r.status_code == 200 and len(r.content) > 1000:
+            return base64.b64encode(r.content).decode("ascii")
+    except Exception as e: print("app tts err", repr(e))
+    return None
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -945,7 +995,10 @@ class H(BaseHTTPRequestHandler):
         self.send_response(200); self.end_headers(); self.wfile.write(b"ok siraj")
     def do_HEAD(self): self.send_response(200); self.end_headers()
     def do_POST(self):
-        n = int(self.headers.get("Content-Length", 0)); body = self.rfile.read(n)
+        n = int(self.headers.get("Content-Length", 0))
+        if self.path.startswith("/app/") and n > 8000000:
+            self.send_response(413); self.end_headers(); return
+        body = self.rfile.read(n)
         if self.path == f"/app/{SECRET}/chat":
             if SHUTTING:
                 self.send_response(503); self.end_headers(); return
@@ -954,13 +1007,28 @@ class H(BaseHTTPRequestHandler):
                 d = json.loads(body or b"{}")
                 uid = re.sub(r"[^A-Za-z0-9_-]", "", str(d.get("uid", "")))[:64]
                 q = str(d.get("text", ""))[:1000]
-                if not uid or not q.strip():
+                audio_in = str(d.get("audio_b64", ""))[:3500000]
+                mime = re.sub(r"[^A-Za-z0-9/_.-]", "", str(d.get("mime", "audio/m4a")))[:40] or "audio/m4a"
+                persona = re.sub(r"[^a-z]", "", str(d.get("persona", "serious")))[:20] or "serious"
+                want_audio = bool(d.get("want_audio"))
+                if not uid or (not q.strip() and not audio_in):
                     code, out = 400, {"ok": False, "error": "bad_request"}
                 elif not allowed("app:" + uid, "chat", 30):
                     out = {"ok": False, "error": "rate_limited"}
                 else:
-                    t = app_reply(uid, q)
+                    heard = None
+                    if audio_in:
+                        heard = app_transcribe(audio_in, mime)
+                        if heard:
+                            q = (q.strip() + " " + heard).strip() if q.strip() else heard
+                    t = app_reply(uid, q, persona) if q.strip() else None
+                    if not t and audio_in and heard == "":
+                        t = "ما سمعت منيح، عيد التسجيل بصوت أوضح."
                     out = {"ok": bool(t), "reply": t or "ما قدرت أرد هسا، جرّب بعد شوي."}
+                    if heard: out["heard"] = heard
+                    if t and want_audio:
+                        a = app_tts(t)
+                        if a: out["audio_b64"] = a
             except Exception as e:
                 print("app chat err", repr(e))
                 code, out = 400, {"ok": False, "error": "bad_request"}
