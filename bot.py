@@ -812,6 +812,19 @@ _RQ = r"(?:احك[يى](?:ل[يى]|لنا)?|قول(?:ل[يى]|لنا|[يى])?|ق
 _NN = r"(?:نكتة|نكته|نكت|اغنية|اغنيه|اغاني|قصة|قصه|حكاية|حكايه|فزورة|فزوره|لغز|الغاز|لعبة|لعبه)"
 GAMEREQ_RE = re.compile(r"(?<![\u0621-\u064A])" + _RQ + r"\s+(?:\S+\s+){0,1}?" + _NN + r"(?![\u0621-\u064A])|(?<![\u0621-\u064A])(?:غنيلي|غنيلنا|غني\s+لي|غني\s+لنا|نلعب|العب\s+معي|العب\s+معنا|تلعب\s+معي|تلعب\s+معنا|بدي\s+العب|بدنا\s+نلعب)(?![\u0621-\u064A])")
 
+SONG_RE = re.compile(r"(?:(?:بد[يى]|بدنا|اريد|أريد|ممكن|شغل(?:ل[يى]|لنا)?|نزل(?:ل[يى]|لنا)?|هات(?:ل[يى])?|جيب(?:ل[يى])?|سمعن[يى]|سمعنا|اسمعن[يى])\s+)?(?:أغنية|اغنية|أغنيه|اغنيه|اغنيّة|song)\s+(.{2,80})|^(?:شغل(?:ل[يى]|لنا)?|نزل(?:ل[يى]|لنا)?)\s+(.{2,80})$", re.I)
+def song_query(q):
+    t = re.sub(r"\s+", " ", (q or "")).strip(" .!؟?،")
+    for w in NAME_WORDS + ["@" + (BOT_USERNAME or "")]:
+        if w: t = re.sub(re.escape(w), " ", t, flags=re.I)
+    t = re.sub(r"\s+", " ", t).strip(" .!؟?،")
+    mm = SONG_RE.search(t)
+    if not mm: return None
+    name = (mm.group(1) or mm.group(2) or "").strip(" .!؟?،")
+    name = re.sub(r"^(?:اسمها|اسمه|بعنوان|عنوانها|اللي اسمها|لـ?|ل)\s+", "", name).strip()
+    if len(name) < 2 or URL_RE.search(name): return None
+    return name
+
 def on_message(m):
     chat = m["chat"]["id"]; mid = m["message_id"]
     if OWNER_ID and m.get("from", {}).get("id") == OWNER_ID and m["chat"]["type"] == "private" and (m.get("text") or "").strip().lower() == "diag":
@@ -860,12 +873,14 @@ def on_message(m):
     who = ("[المتحدث: %s، %s]" % (nm, ghint)) if (first and nm) else ("[المتحدث: %s]" % ghint)
     if adm: who = who[:-1] + "، " + ADMIN_HINT + "]"
     urls = [u for u in URL_RE.findall(text) if any(s in u for s in VID_SITES)]
-    if m["chat"]["type"] == "private":
-        if q.startswith("/start"):
-            welcome(chat)
+    private = m["chat"]["type"] == "private"
+    if private and q.startswith("/start"):
+        welcome(chat)
         return
     if DEV_RE.search(_norm(q)) or DEV_RE.search(q): return human_send(chat, DEV_REPLY, mid)
-    if GAMEREQ_RE.search(_norm(q)) or GAMEREQ_RE.search(q): return human_send(chat, "هاي الخدمة مش متوفرة.", mid)
+    _sq = song_query(q)
+    if _sq: return do_song(chat, _sq, mid)  # songs by title work in private chats and groups
+    if not private and (GAMEREQ_RE.search(_norm(q)) or GAMEREQ_RE.search(q)): return human_send(chat, "هاي الخدمة مش متوفرة.", mid)
     if urls:
         if member_count(chat) > 20: return  # video downloads only in groups of 20 members or fewer
         return do_video(chat, urls[0], mid)
