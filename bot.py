@@ -915,6 +915,28 @@ class H(BaseHTTPRequestHandler):
     def do_HEAD(self): self.send_response(200); self.end_headers()
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0)); body = self.rfile.read(n)
+        if self.path == f"/app/{SECRET}/chat":
+            if SHUTTING:
+                self.send_response(503); self.end_headers(); return
+            code = 200
+            try:
+                d = json.loads(body or b"{}")
+                uid = re.sub(r"[^A-Za-z0-9_-]", "", str(d.get("uid", "")))[:64]
+                q = str(d.get("text", ""))[:1000]
+                if not uid or not q.strip():
+                    code, out = 400, {"ok": False, "error": "bad_request"}
+                elif not allowed("app:" + uid, "chat", 30):
+                    out = {"ok": False, "error": "rate_limited"}
+                else:
+                    t = app_reply(uid, q)
+                    out = {"ok": bool(t), "reply": t or "ما قدرت أرد هسا، جرّب بعد شوي."}
+            except Exception:
+                code, out = 400, {"ok": False, "error": "bad_request"}
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))
+            return
         ok = self.path == f"/hook/{SECRET}"
         if ok and SHUTTING:
             self.send_response(503); self.end_headers(); return  # Telegram redelivers this later
