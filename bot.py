@@ -556,6 +556,7 @@ def spam_msg(m):
     t = m.get("text") or m.get("caption") or ""
     if not t.strip() or AR_RE.search(t): return False  # Arabic text is never treated as spam
     if not re.search(r"[A-Za-z]", t): return False
+    if has_link(m) and member_count(m["chat"]["id"]) <= 100: return False  # links are never removed in groups of 100 or fewer
     if SPAM_EN.search(t): return True
     chat = m["chat"]["id"]; uid = m.get("from", {}).get("id", 0)
     recent = time.time() - JOIN_TS.get((chat, uid), 0) < 3600
@@ -780,9 +781,9 @@ def moderate(m):
     if t and addressed(m) and is_mild(t):
         notice(chat, uid, "الله يسامحك")  # light mistake / mild rudeness: forgiving reply only
         return True
-    if is_forward(m):
+    if is_forward(m) and not (has_link(m) and member_count(chat) <= 100):
         return delete()
-    if has_link(m) and not video_to_bot(m) and member_count(chat) > 50:  # groups of 50 or fewer: links allowed
+    if has_link(m) and not video_to_bot(m) and member_count(chat) > 100:  # groups of 100 or fewer: links allowed
         if delete():
             notice(chat, uid, "ممنوع الروابط")
             return True
