@@ -991,7 +991,7 @@ def app_image_fetch(url):
             r = requests.get(url, timeout=50)
             if r.status_code == 200 and len(r.content) > 2000 and r.headers.get("content-type", "").startswith("image"):
                 return base64.b64encode(r.content).decode("ascii")
-            LAST_IMG_ERR[0] = "%s %s %s" % (r.status_code, r.headers.get("content-type", ""), len(r.content))
+            LAST_IMG_ERR[0] = "%s %s" % (r.status_code, r.text[:300])
         except Exception as e:
             LAST_IMG_ERR[0] = repr(e)[:100]; print("app img fetch err", repr(e)[:80])
     return None
