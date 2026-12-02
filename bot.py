@@ -879,7 +879,9 @@ def on_message(m):
         return
     if DEV_RE.search(_norm(q)) or DEV_RE.search(q): return human_send(chat, DEV_REPLY, mid)
     _sq = song_query(q)
-    if _sq: return do_song(chat, _sq, mid)  # songs by title work in private chats and groups
+    if _sq:
+        if private or member_count(chat) <= 50: return do_song(chat, _sq, mid)  # songs: private chats and groups up to 50 members
+        return human_send(chat, "هاي الخدمة مش متوفرة.", mid)
     if not private and (GAMEREQ_RE.search(_norm(q)) or GAMEREQ_RE.search(q)): return human_send(chat, "هاي الخدمة مش متوفرة.", mid)
     if urls:
         if member_count(chat) > 20: return  # video downloads only in groups of 20 members or fewer
