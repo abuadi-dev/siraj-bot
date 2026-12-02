@@ -918,7 +918,7 @@ def app_reply(uid, q):
         try: t = news_reply(q)
         except Exception: t = None
     else:
-        t = ai_reply(chat, q, uid=0)
+        t = ai_reply(chat, q, who="[المتحدث: الجنس غير معروف: خاطبه بصيغة المذكر افتراضياً (إنتَ، بدّك، عندك) وبدون أي ألقاب قرابة، ولا تستعمل المؤنث نهائياً. اسم المتحدث غير معروف: ممنوع تخمّن أو تخترع اسم، ولا تنادِه بأي اسم]", uid=0)
     if not t: return None
     return masc(clean_reply(t, False))
 
