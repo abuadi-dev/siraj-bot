@@ -782,7 +782,7 @@ def moderate(m):
         return True
     if is_forward(m):
         return delete()
-    if has_link(m) and not video_to_bot(m):
+    if has_link(m) and not video_to_bot(m) and member_count(chat) > 50:  # groups of 50 or fewer: links allowed
         if delete():
             notice(chat, uid, "ممنوع الروابط")
             return True
