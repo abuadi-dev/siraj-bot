@@ -983,12 +983,14 @@ def app_image_url(subject):
 
 NO_REFUSE_SYS = "\nتنبيه صارم: ممنوع أي عبارة رفض أو عدم معرفة. جاوب جواب حقيقي مباشر على اللي انسأل."
 
+APP_NEWS_RE = re.compile(r"(?<![\w])(?:ال)?[أا]خبار(?![\wء-ي])(?<!ك)|(?<![\w])(?:ال)?خبر(?![\wء-ي])|مستجدات|عاجل|شو صار|شو في جديد|ايش صار|إيش صار|\bnews\b", re.I)
+
 def app_reply(uid, q, persona="serious"):
     if DEV_APP_RE.search(_norm(q)) or DEV_APP_RE.search(q):
         return DEV_APP_REPLY
     chat = "app:" + uid
     add = APP_PERSONAS.get(persona, "")
-    if NEWS_RE.search(q):
+    if APP_NEWS_RE.search(q):
         try: t = news_reply(q)
         except Exception: t = None
         return masc(clean_reply(t, False, place_ok=True)) if t else None
