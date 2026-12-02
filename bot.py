@@ -293,14 +293,14 @@ def upload(method, field, chat, path, reply_to=None, **extra):
 
 # ---------- AI ----------
 MODEL_COOL = {}
-def ai(chat, prompt, system=SYSTEM, who=None, uid=0, strong=False):
+def ai(chat, prompt, system=SYSTEM, who=None, uid=0, strong=False, max_tokens=2000, hist=20):
     if not GEMINI: return None
     if who: prompt = who + "\n" + prompt
     h = load_hist(chat, uid)
     h.append({"role": "user", "parts": [{"text": prompt}]})
-    del h[:-20]
+    del h[:-hist]
     body = {"systemInstruction": {"parts": [{"text": system}]}, "contents": h,
-            "generationConfig": {"maxOutputTokens": 2000, "temperature": 0.5}}
+            "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.5}}
     models = ("gemini-flash-latest", "gemini-flash-lite-latest", "gemini-3-flash-preview", "gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash") if strong else ("gemini-flash-lite-latest", "gemini-flash-latest", "gemini-3-flash-preview", "gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash")
     t_end = time.time() + 45
     for rnd in range(3):  # never give up after one pass: free quota is per model and per minute
@@ -985,7 +985,12 @@ NO_REFUSE_SYS = "\nتنبيه صارم: ممنوع أي عبارة رفض أو �
 
 APP_NEWS_RE = re.compile(r"(?<![\w])(?:ال)?[أا]خبار(?![\wء-ي])(?<!ك)|(?<![\w])(?:ال)?خبر(?![\wء-ي])|مستجدات|عاجل|شو صار|شو في جديد|ايش صار|إيش صار|\bnews\b", re.I)
 
+VOICE_REQ_RE = re.compile(r"(كلمني|تكلمني|احكيني|تحكيني|احكي معي|رد علي|ترد علي|ردلي).{0,12}(صوت|بالصوت)|(صوت|بالصوت).{0,12}(كلمني|تكلمني|رد|احكي)|ردود صوتية")
+VOICE_REQ_REPLY = "أكيد! فعّل «الرد الصوتي» من الإعدادات، وبعدها بجاوبك بصوتي مع زر تشغيل تحت كل رد. وتقدر كمان تبعتلي تسجيل صوتي بزر المايك."
+
 def app_reply(uid, q, persona="serious"):
+    if VOICE_REQ_RE.search(q):
+        return VOICE_REQ_REPLY
     if DEV_APP_RE.search(_norm(q)) or DEV_APP_RE.search(q):
         return DEV_APP_REPLY
     chat = "app:" + uid
@@ -994,9 +999,9 @@ def app_reply(uid, q, persona="serious"):
         try: t = news_reply(q)
         except Exception: t = None
         return masc(clean_reply(t, False, place_ok=True)) if t else None
-    t = ai(chat, q, system=APP_SYSTEM + add, who=APP_WHO, uid=0, strong=True)
+    t = ai(chat, q, system=APP_SYSTEM + add, who=APP_WHO, uid=0, strong=False, max_tokens=500, hist=10)
     if t and REFUSE_RE.search(t):
-        t2 = ai(chat, q, system=APP_SYSTEM + add + NO_REFUSE_SYS, who=APP_WHO, uid=0, strong=True)
+        t2 = ai(chat, q, system=APP_SYSTEM + add + NO_REFUSE_SYS, who=APP_WHO, uid=0, strong=False, max_tokens=500, hist=10)
         if t2 and not REFUSE_RE.search(t2): t = t2
     if not t: return None
     return masc(clean_reply(t, False, place_ok=True))
