@@ -1038,6 +1038,9 @@ def app_reply(uid, q, persona="serious"):
         except Exception: t = None
         return masc(clean_reply(t, False, place_ok=True)) if t else None
     t = ai(chat, q, system=APP_SYSTEM + add, who=APP_WHO, uid=0, strong=False, max_tokens=500, hist=10)
+    if t and re.sub(r"[\s.!،؟?]", "", t) in ("أمرك", "ابشر", "أبشر", "تمام", "من عيوني", "أمرك يا غالي"):
+        t3 = ai(chat, q + " (جاوب جواب كامل مفيد بجملة أو جملتين، مش كلمة وحدة. إذا سأل عن اسمك فاسمك سراج.)", system=APP_SYSTEM + add, who=APP_WHO, uid=0, strong=False, max_tokens=500, hist=10)
+        if t3: t = t3
     if t and REFUSE_RE.search(t):
         t2 = ai(chat, q, system=APP_SYSTEM + add + NO_REFUSE_SYS, who=APP_WHO, uid=0, strong=False, max_tokens=500, hist=10)
         if t2 and not REFUSE_RE.search(t2): t = t2
