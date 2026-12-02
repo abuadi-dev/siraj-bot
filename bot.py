@@ -982,7 +982,7 @@ def app_image_url(subject):
             + f"?width=768&height=768&nologo=true&safe=true&seed={random.randint(1, 999999)}")
 
 LAST_IMG = {}
-IMG_FAIL_RE = re.compile(r"مفتح|ما فتح|مش فاتح|ما اشتغل|مش ظاهر|ما ظهر|ما طلع|مش طالع|ما بان|مش راضي|فشل|ما حمل|مش عم يحمل|عيد الصورة|ثاني|مرة تانية|غيرها|غيّرها")
+IMG_FAIL_RE = re.compile(r"مفتح|ما فتح|مش فاتح|ما اشتغل|مش ظاهر|ما ظهر|ما طلع|مش طالع|ما بان|مش راضي|فشل|ما حمل|مش عم يحمل|عيد الصورة|مرة تانية|غيرها|غيّرها")
 
 def app_image_fetch(url):
     """Fetch the generated image on the server so the phone only talks to us. -> base64 jpeg or None"""
@@ -991,8 +991,11 @@ def app_image_fetch(url):
             r = requests.get(url, timeout=50)
             if r.status_code == 200 and len(r.content) > 2000 and r.headers.get("content-type", "").startswith("image"):
                 return base64.b64encode(r.content).decode("ascii")
-        except Exception as e: print("app img fetch err", repr(e)[:80])
+            LAST_IMG_ERR[0] = "%s %s %s" % (r.status_code, r.headers.get("content-type", ""), len(r.content))
+        except Exception as e:
+            LAST_IMG_ERR[0] = repr(e)[:100]; print("app img fetch err", repr(e)[:80])
     return None
+LAST_IMG_ERR = [""]
 
 NO_REFUSE_SYS = "\nتنبيه صارم: ممنوع أي عبارة رفض أو عدم معرفة. جاوب جواب حقيقي مباشر على اللي انسأل."
 
@@ -1100,6 +1103,7 @@ class H(BaseHTTPRequestHandler):
                         out["image_url"] = img_url
                         ib = app_image_fetch(img_url)
                         if ib: out["image_b64"] = ib
+                        else: out["img_err"] = LAST_IMG_ERR[0]
                     if heard: out["heard"] = heard
                     if t and want_audio:
                         a = app_tts(t)
