@@ -908,6 +908,20 @@ def _handle(upd):
     except Exception as e:
         import traceback; print("handle err", repr(e), traceback.format_exc()[-600:])
 
+
+# ---------- Siraj Android app endpoint ----------
+def app_reply(uid, q):
+    if GAMEREQ_RE.search(_norm(q)) or GAMEREQ_RE.search(q):
+        return "هاي الخدمة مش متوفرة."
+    chat = "app:" + uid
+    if NEWS_RE.search(q):
+        try: t = news_reply(q)
+        except Exception: t = None
+    else:
+        t = ai_reply(chat, q, uid=0)
+    if not t: return None
+    return masc(clean_reply(t, False))
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_GET(self):
@@ -930,7 +944,8 @@ class H(BaseHTTPRequestHandler):
                 else:
                     t = app_reply(uid, q)
                     out = {"ok": bool(t), "reply": t or "ما قدرت أرد هسا، جرّب بعد شوي."}
-            except Exception:
+            except Exception as e:
+                print("app chat err", repr(e))
                 code, out = 400, {"ok": False, "error": "bad_request"}
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
