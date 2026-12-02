@@ -989,6 +989,7 @@ IMG_FAIL_RE = re.compile(r"وينها|وينه|وين الصور|وين صورت
 IMG_TOK = {}      # token -> pollinations url
 IMG_BYTES = {}    # token -> (content_type, bytes)
 IMG_LOCK = threading.Lock()
+KEY_OFF = [0]
 
 def app_image_proxy_url(url):
     import secrets
@@ -1008,7 +1009,12 @@ def app_image_bytes(tok):
         end = time.time() + 100
         while time.time() < end:
             try:
-                r = requests.get(url, timeout=60)
+                key = os.environ.get("POLLI_KEY", "")
+                hdr = {"Authorization": "Bearer " + key} if key and time.time() > KEY_OFF[0] else {}
+                r = requests.get(url, headers=hdr, timeout=60)
+                if hdr and r.status_code in (401, 402, 403):
+                    KEY_OFF[0] = time.time() + 3600  # key unusable (e.g. quest balance spent): fall back to keyless free tier
+                    print("polli key rejected", r.status_code); continue
                 if r.status_code == 200 and len(r.content) > 2000 and r.headers.get("content-type", "").startswith("image"):
                     IMG_BYTES[tok] = (r.headers["content-type"].split(";")[0], r.content)
                     while len(IMG_BYTES) > 30: IMG_BYTES.pop(next(iter(IMG_BYTES)))
