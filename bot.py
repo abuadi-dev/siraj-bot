@@ -984,18 +984,40 @@ def app_image_url(subject):
 LAST_IMG = {}
 IMG_FAIL_RE = re.compile(r"مفتح|ما فتح|مش فاتح|ما اشتغل|مش ظاهر|ما ظهر|ما طلع|مش طالع|ما بان|مش راضي|فشل|ما حمل|مش عم يحمل|عيد الصورة|مرة تانية|غيرها|غيّرها")
 
-def app_image_fetch(url):
-    """Fetch the generated image on the server so the phone only talks to us. -> base64 jpeg or None"""
-    for _ in range(2):
-        try:
-            r = requests.get(url, timeout=50)
-            if r.status_code == 200 and len(r.content) > 2000 and r.headers.get("content-type", "").startswith("image"):
-                return base64.b64encode(r.content).decode("ascii")
-            LAST_IMG_ERR[0] = "%s %s" % (r.status_code, r.text[:300])
-        except Exception as e:
-            LAST_IMG_ERR[0] = repr(e)[:100]; print("app img fetch err", repr(e)[:80])
+IMG_TOK = {}      # token -> pollinations url
+IMG_BYTES = {}    # token -> (content_type, bytes)
+IMG_LOCK = threading.Lock()
+
+def app_image_proxy_url(url):
+    import secrets
+    tok = secrets.token_urlsafe(12)
+    IMG_TOK[tok] = url
+    while len(IMG_TOK) > 200: IMG_TOK.pop(next(iter(IMG_TOK)))
+    host = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
+    return f"{host}/app/{SECRET}/img/{tok}" if host else url
+
+def app_image_bytes(tok):
+    """Fetch (and cache) the image server-side; Pollinations free tier = 1 image/45s per IP, so wait and retry."""
+    if tok in IMG_BYTES: return IMG_BYTES[tok]
+    url = IMG_TOK.get(tok)
+    if not url: return None
+    with IMG_LOCK:
+        if tok in IMG_BYTES: return IMG_BYTES[tok]
+        end = time.time() + 100
+        while time.time() < end:
+            try:
+                r = requests.get(url, timeout=60)
+                if r.status_code == 200 and len(r.content) > 2000 and r.headers.get("content-type", "").startswith("image"):
+                    IMG_BYTES[tok] = (r.headers["content-type"].split(";")[0], r.content)
+                    while len(IMG_BYTES) > 30: IMG_BYTES.pop(next(iter(IMG_BYTES)))
+                    return IMG_BYTES[tok]
+                m = re.search(r"Retry after (\d+)s", r.text or "")
+                wait = int(m.group(1)) + 1 if (r.status_code == 402 and m) else 4
+                print("img fetch", r.status_code, wait)
+                time.sleep(min(wait, 50))
+            except Exception as e:
+                print("img fetch err", repr(e)[:80]); time.sleep(4)
     return None
-LAST_IMG_ERR = [""]
 
 NO_REFUSE_SYS = "\nتنبيه صارم: ممنوع أي عبارة رفض أو عدم معرفة. جاوب جواب حقيقي مباشر على اللي انسأل."
 
@@ -1052,6 +1074,13 @@ def app_tts(text):
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_GET(self):
+        pre = f"/app/{SECRET}/img/"
+        if self.path.startswith(pre):
+            res = app_image_bytes(re.sub(r"[^A-Za-z0-9_-]", "", self.path[len(pre):])[:40])
+            if not res:
+                self.send_response(504); self.end_headers(); return
+            self.send_response(200); self.send_header("Content-Type", res[0]); self.send_header("Content-Length", str(len(res[1])))
+            self.send_header("Cache-Control", "max-age=86400"); self.end_headers(); self.wfile.write(res[1]); return
         self.send_response(200); self.end_headers(); self.wfile.write(b"ok siraj")
     def do_HEAD(self): self.send_response(200); self.end_headers()
     def do_POST(self):
@@ -1099,11 +1128,7 @@ class H(BaseHTTPRequestHandler):
                     if not t and audio_in and heard == "":
                         t = "ما سمعت منيح، عيد التسجيل بصوت أوضح."
                     out = {"ok": bool(t), "reply": t or "ما قدرت أرد هسا، جرّب بعد شوي."}
-                    if img_url:
-                        out["image_url"] = img_url
-                        ib = app_image_fetch(img_url)
-                        if ib: out["image_b64"] = ib
-                        else: out["img_err"] = LAST_IMG_ERR[0]
+                    if img_url: out["image_url"] = app_image_proxy_url(img_url)
                     if heard: out["heard"] = heard
                     if t and want_audio:
                         a = app_tts(t)
