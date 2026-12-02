@@ -781,7 +781,7 @@ def moderate(m):
     if t and addressed(m) and is_mild(t):
         notice(chat, uid, "الله يسامحك")  # light mistake / mild rudeness: forgiving reply only
         return True
-    if is_forward(m) and not (has_link(m) and member_count(chat) <= 100):
+    if is_forward(m) and member_count(chat) > 100:  # forwards allowed in groups of 100 or fewer
         return delete()
     if has_link(m) and not video_to_bot(m) and member_count(chat) > 100:  # groups of 100 or fewer: links allowed
         if delete():
