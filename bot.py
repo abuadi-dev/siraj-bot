@@ -878,6 +878,8 @@ def on_message(m):
         welcome(chat)
         return
     if DEV_RE.search(_norm(q)) or DEV_RE.search(q): return human_send(chat, DEV_REPLY, mid)
+    if quran_request(m, q): return
+    if not private and contest_command(m, q, adm): return
     _sq = song_query(q)
     if _sq:
         if private or member_count(chat) <= 50: return do_song(chat, _sq, mid)  # songs: private chats and groups up to 50 members
@@ -939,9 +941,201 @@ def _handle(upd):
         if "message" in upd: on_message(upd["message"])
         elif "callback_query" in upd: on_callback(upd["callback_query"])
         elif "my_chat_member" in upd: on_member(upd["my_chat_member"])
+        elif "poll_answer" in upd: on_poll_answer(upd["poll_answer"])
     except Exception as e:
         import traceback; print("handle err", repr(e), traceback.format_exc()[-600:])
 
+
+
+# ---------- Quran audio + group contests ----------
+SURAHS = ["الفاتحة","البقرة","آل عمران","النساء","المائدة","الأنعام","الأعراف","الأنفال","التوبة","يونس","هود","يوسف","الرعد","إبراهيم","الحجر","النحل","الإسراء","الكهف","مريم","طه","الأنبياء","الحج","المؤمنون","النور","الفرقان","الشعراء","النمل","القصص","العنكبوت","الروم","لقمان","السجدة","الأحزاب","سبأ","فاطر","يس","الصافات","ص","الزمر","غافر","فصلت","الشورى","الزخرف","الدخان","الجاثية","الأحقاف","محمد","الفتح","الحجرات","ق","الذاريات","الطور","النجم","القمر","الرحمن","الواقعة","الحديد","المجادلة","الحشر","الممتحنة","الصف","الجمعة","المنافقون","التغابن","الطلاق","التحريم","الملك","القلم","الحاقة","المعارج","نوح","الجن","المزمل","المدثر","القيامة","الإنسان","المرسلات","النبأ","النازعات","عبس","التكوير","الانفطار","المطففين","الانشقاق","البروج","الطارق","الأعلى","الغاشية","الفجر","البلد","الشمس","الليل","الضحى","الشرح","التين","العلق","القدر","البينة","الزلزلة","العاديات","القارعة","التكاثر","العصر","الهمزة","الفيل","قريش","الماعون","الكوثر","الكافرون","النصر","المسد","الإخلاص","الفلق","الناس"]
+def _qn(s):
+    s = _norm(s or "")
+    s = re.sub(r"[\u064B-\u0652\u0640]", "", s)
+    s = s.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ى", "ي").replace("ة", "ه").replace("ؤ", "و").replace("ئ", "ي")
+    return s.strip()
+SURAH_KEYS = [(i + 1, _qn(n)) for i, n in enumerate(SURAHS)]
+SURAH_ALIAS = {36: ["ياسين"], 112: ["قل هو الله احد"], 3: ["ال عمران", "عمران"]}
+QURAN_BASE = "https://server8.mp3quran.net/afs/%03d.mp3"      # Mishary Alafasy, full surah
+AYAH_BASE = "https://everyayah.com/data/Alafasy_128kbps/%03d%03d.mp3"  # per ayah
+QURAN_ASK_RE = re.compile(r"(?<![ء-ي])(?:قران|القران|تلاوه|سوره|ايه الكرسي|اية الكرسي)(?![ء-ي])")
+QURAN_VERB_RE = re.compile(r"(?<![ء-ي])(?:بدي|بدنا|ابي|ابغي|ابغى|اريد|ارسل|ارسلي|اعطني|عطني|اعطنا|هات|هاتلي|سمعني|سمعنا|اسمعني|اسمعنا|اسمع|شغل|شغلي|ممكن|بتقدر|تسجيل|تسجيلات|صوتيه|تلاوه|اقرا|استمع)(?![ء-ي])")
+
+def find_surah(q):
+    qn = _qn(q)
+    best = None
+    for num, name in SURAH_KEYS:
+        base = name[2:] if name.startswith("ال") else name
+        for k in [base] + SURAH_ALIAS.get(num, []):
+            k = k[2:] if k.startswith("ال") else k
+            if len(k) < 2: continue
+            if re.search(r"(?<![ء-ي])(?:ال)?" + re.escape(k) + r"(?![ء-ي])", qn):
+                if not best or len(k) > best[1]: best = (num, len(k))
+    return best[0] if best else None
+
+RESOLVED = {}
+def _http_size(url):
+    try:
+        r = requests.head(url, allow_redirects=True, timeout=15)
+        RESOLVED[url] = r.url
+        return int(r.headers.get("Content-Length", 0))
+    except Exception: return 0
+
+def send_quran_audio(chat, mid, num, ayah=None):
+    name = SURAHS[num - 1]
+    if ayah:
+        url = AYAH_BASE % (num, ayah); cap = "سورة %s، الآية %d" % (name, ayah)
+    else:
+        url = QURAN_BASE % num; cap = "سورة %s" % name
+    size = _http_size(url)
+    kw = dict(chat_id=chat, caption=cap + "\nبصوت الشيخ مشاري العفاسي", title=cap, performer="مشاري العفاسي",
+              reply_parameters={"message_id": mid, "allow_sending_without_reply": True})
+    if 0 < size <= 19_000_000:
+        r = tg("sendAudio", audio=RESOLVED.get(url, url), **kw)
+        if r.get("ok"): return True
+    if 0 < size <= 48_000_000:
+        path = tempfile.mktemp(suffix=".mp3")
+        try:
+            with requests.get(url, stream=True, timeout=60) as rr:
+                with open(path, "wb") as f:
+                    for part in rr.iter_content(1 << 16): f.write(part)
+            r = upload("sendAudio", "audio", chat, path, mid, caption=cap + "\nبصوت الشيخ مشاري العفاسي", title=cap, performer="مشاري العفاسي")
+            if r.get("ok"): return True
+        except Exception as e: print("quran upload err", repr(e))
+        finally:
+            try: os.remove(path)
+            except Exception: pass
+    send(chat, "تلاوة %s ملفها كبير ولا يمكن إرساله هنا مباشرة. يمكنك الاستماع إليها من هذا الرابط:\n%s" % (name, url), mid)
+    return True
+
+def quran_request(m, q):
+    """Returns True if the message was a Quran audio request and was handled."""
+    chat = m["chat"]["id"]; mid = m["message_id"]
+    qn = _qn(q)
+    if not QURAN_ASK_RE.search(qn): return False
+    if not QURAN_VERB_RE.search(qn): return False
+    if re.search(r"ايه الكرسي", qn):
+        send_quran_audio(chat, mid, 2, 255); return True
+    num = find_surah(q)
+    if num:
+        am = re.search(r"(?<![ء-ي])ايه\s*(?:رقم\s*)?(\d{1,3})", qn)
+        send_quran_audio(chat, mid, num, int(am.group(1)) if am else None); return True
+    human_send(chat, "أي سورة تريد؟ اكتب مثلاً: سراج، سورة الكهف.", mid)
+    return True
+
+# ----- contests -----
+QBANK = [
+ ("كم عدد سور القرآن الكريم؟", ["100", "110", "114", "120"], 2),
+ ("ما أطول سورة في القرآن الكريم؟", ["البقرة", "آل عمران", "النساء", "المائدة"], 0),
+ ("ما أقصر سورة في القرآن الكريم؟", ["الكوثر", "الإخلاص", "العصر", "النصر"], 0),
+ ("كم عدد أركان الإسلام؟", ["3", "4", "5", "6"], 2),
+ ("في أي شهر نزل القرآن الكريم؟", ["رجب", "شعبان", "رمضان", "شوال"], 2),
+ ("ما اسم الغار الذي نزل فيه الوحي أول مرة على النبي محمد ﷺ؟", ["غار ثور", "غار حراء", "غار أحد", "غار عرفة"], 1),
+ ("من هو أول الخلفاء الراشدين؟", ["عمر بن الخطاب", "عثمان بن عفان", "أبو بكر الصديق", "علي بن أبي طالب"], 2),
+ ("كم عدد الصلوات المفروضة في اليوم والليلة؟", ["3", "4", "5", "6"], 2),
+ ("ما السورة التي تُسمى عروس القرآن؟", ["الرحمن", "يس", "الملك", "الكهف"], 0),
+ ("من النبي الذي ابتلعه الحوت؟", ["يونس", "موسى", "نوح", "صالح"], 0),
+ ("في أي مدينة وُلد النبي محمد ﷺ؟", ["المدينة المنورة", "مكة المكرمة", "الطائف", "القدس"], 1),
+ ("إلى أي مدينة هاجر النبي ﷺ؟", ["الطائف", "القدس", "المدينة المنورة", "الحبشة"], 2),
+ ("ما القبلة الأولى للمسلمين؟", ["المسجد الأقصى", "مسجد قباء", "المسجد النبوي", "جبل أحد"], 0),
+ ("من النبي الملقب بخليل الله؟", ["موسى", "إبراهيم", "عيسى", "إسماعيل"], 1),
+ ("من الملك الموكل بالوحي؟", ["ميكائيل", "إسرافيل", "جبريل", "مالك"], 2),
+ ("ما أول غزوة كبرى في الإسلام؟", ["أحد", "الخندق", "بدر", "حنين"], 2),
+ ("ما اسم والدة النبي عيسى عليه السلام؟", ["آسية", "مريم", "هاجر", "خديجة"], 1),
+ ("من فتح القسطنطينية؟", ["محمد الفاتح", "صلاح الدين الأيوبي", "هارون الرشيد", "طارق بن زياد"], 0),
+ ("من القائد الذي حرّر بيت المقدس من الصليبيين عام 583 هجري؟", ["قطز", "صلاح الدين الأيوبي", "بيبرس", "نور الدين زنكي"], 1),
+ ("في أي معركة هُزم المغول بقيادة سيف الدين قطز؟", ["حطين", "عين جالوت", "اليرموك", "القادسية"], 1),
+ ("كم عدد القارات؟", ["5", "6", "7", "8"], 2),
+ ("ما أكبر قارة في العالم؟", ["أفريقيا", "آسيا", "أوروبا", "أمريكا الشمالية"], 1),
+ ("ما أكبر محيط في العالم؟", ["الأطلسي", "الهندي", "الهادئ", "المتجمد الشمالي"], 2),
+ ("ما أعلى جبل في العالم؟", ["كليمنجارو", "إفرست", "مون بلان", "أكونكاغوا"], 1),
+ ("ما عاصمة مصر؟", ["الإسكندرية", "القاهرة", "الجيزة", "أسوان"], 1),
+ ("ما عاصمة المملكة العربية السعودية؟", ["جدة", "مكة المكرمة", "الرياض", "الدمام"], 2),
+ ("ما عاصمة اليابان؟", ["كيوتو", "أوساكا", "طوكيو", "هيروشيما"], 2),
+ ("ما أكبر دولة عربية من حيث المساحة؟", ["السعودية", "السودان", "الجزائر", "ليبيا"], 2),
+ ("ما أصغر دولة في العالم من حيث المساحة؟", ["موناكو", "الفاتيكان", "سان مارينو", "ليختنشتاين"], 1),
+ ("ما الكوكب الأقرب إلى الشمس؟", ["الزهرة", "عطارد", "المريخ", "الأرض"], 1),
+ ("ما الكوكب المعروف بالكوكب الأحمر؟", ["المريخ", "المشتري", "زحل", "عطارد"], 0),
+ ("ما أكبر كوكب في المجموعة الشمسية؟", ["زحل", "المشتري", "نبتون", "الأرض"], 1),
+ ("كم عدد أسنان الإنسان البالغ؟", ["28", "30", "32", "36"], 2),
+ ("ما الغاز الذي يحتاجه الإنسان للتنفس؟", ["النيتروجين", "الأكسجين", "الهيدروجين", "ثاني أكسيد الكربون"], 1),
+ ("ما العنصر الذي رمزه الكيميائي Au؟", ["الفضة", "الحديد", "الذهب", "النحاس"], 2),
+ ("كم يساوي 12 × 12؟", ["124", "132", "144", "154"], 2),
+ ("ما أسرع حيوان بري؟", ["الأسد", "الفهد", "الحصان", "النمر"], 1),
+ ("ما أكبر عضو في جسم الإنسان؟", ["الكبد", "الرئتان", "الجلد", "الدماغ"], 2),
+ ("ما الحيوان المعروف بسفينة الصحراء؟", ["الحصان", "الجمل", "الفيل", "الحمار"], 1),
+ ("ما أكبر حيوان على وجه الأرض؟", ["الفيل", "القرش الأبيض", "الحوت الأزرق", "الزرافة"], 2),
+ ("كم عدد ألوان قوس قزح؟", ["5", "6", "7", "8"], 2),
+ ("كم عدد أيام السنة الميلادية العادية؟", ["360", "364", "365", "366"], 2),
+]
+CONTESTS = {}   # chat -> dict
+POLLS = {}      # poll_id -> (chat, correct_idx)
+CONTEST_LOCK = threading.Lock()
+START_RE = re.compile(r"(?<![\u0621-\u064A])مسابق[هة](?![\u0621-\u064A])")
+STOP_RE = re.compile(r"(?:وقف|اوقف|الغ|الغي|انه|انهي|اقفل|كفايه|خلص)\w*")
+
+def contest_start(chat, mid, n):
+    with CONTEST_LOCK:
+        if chat in CONTESTS:
+            return send(chat, "هناك مسابقة جارية الآن في هذه المجموعة.", mid)
+        qs = random.sample(QBANK, min(n, len(QBANK)))
+        CONTESTS[chat] = {"scores": {}, "names": {}, "stop": False, "total": len(qs)}
+    send(chat, "تبدأ الآن مسابقة من %d أسئلة. لكل سؤال 25 ثانية، ولكل إجابة صحيحة نقطة. بالتوفيق للجميع." % len(qs))
+    threading.Thread(target=contest_run, args=(chat, qs), daemon=False).start()
+
+def contest_run(chat, qs):
+    try:
+        time.sleep(4)
+        for i, (q, opts, ci) in enumerate(qs):
+            c = CONTESTS.get(chat)
+            if not c or c["stop"]: break
+            order = list(range(4)); random.shuffle(order)
+            o2 = [opts[k] for k in order]; ci2 = order.index(ci)
+            r = tg("sendPoll", chat_id=chat, question="السؤال %d من %d: %s" % (i + 1, len(qs), q), options=o2, type="quiz",
+                   correct_option_id=ci2, is_anonymous=False, open_period=25)
+            if r.get("ok"): POLLS[r["result"]["poll"]["id"]] = (chat, ci2)
+            else:
+                print("poll fail", r.get("description")); send(chat, "تعذر إرسال السؤال. تأكد أن لدي صلاحية إرسال الاستطلاعات."); break
+            for _ in range(32):
+                time.sleep(1)
+                if CONTESTS.get(chat, {}).get("stop"): break
+        c = CONTESTS.get(chat) or {}
+        sc = sorted(c.get("scores", {}).items(), key=lambda kv: -kv[1])
+        if not sc: msg = "انتهت المسابقة. لم تُسجَّل إجابات صحيحة."
+        else:
+            medals = ["الأول", "الثاني", "الثالث"]
+            lines = ["انتهت المسابقة. النتائج النهائية:"]
+            for j, (u, s) in enumerate(sc[:3]):
+                lines.append("المركز %s: %s بـ %d من %d" % (medals[j], c["names"].get(u, "مشارك"), s, c.get("total", 0)))
+            lines.append("مبارك للفائزين وشكراً لجميع المشاركين.")
+            msg = "\n".join(lines)
+        send(chat, msg)
+    except Exception as e: print("contest err", repr(e))
+    finally:
+        with CONTEST_LOCK: CONTESTS.pop(chat, None)
+
+def on_poll_answer(pa):
+    ent = POLLS.get(pa.get("poll_id"))
+    if not ent: return
+    chat, ci = ent
+    c = CONTESTS.get(chat)
+    u = pa.get("user") or {}
+    if not c or not u.get("id") or ci not in (pa.get("option_ids") or []): return
+    c["scores"][u["id"]] = c["scores"].get(u["id"], 0) + 1
+    c["names"][u["id"]] = clean_name(u.get("first_name")) or u.get("first_name") or "مشارك"
+
+def contest_command(m, q, adm):
+    """Returns True if handled."""
+    chat = m["chat"]["id"]; mid = m["message_id"]
+    qn = _qn(q)
+    if not START_RE.search(qn): return False
+    if not adm:
+        send(chat, "المسابقات يبدؤها مشرفو المجموعة فقط.", mid); return True
+    if chat in CONTESTS and STOP_RE.search(qn):
+        CONTESTS[chat]["stop"] = True; send(chat, "تم إيقاف المسابقة.", mid); return True
+    nm = re.search(r"(\d{1,2})", qn)
+    n = max(3, min(15, int(nm.group(1)))) if nm else 5
+    contest_start(chat, mid, n); return True
 
 # ---------- Siraj Android app endpoint ----------
 APP_WHO = "[المتحدث: الجنس غير معروف: خاطبه بصيغة المذكر افتراضياً (إنتَ، بدّك، عندك) وبدون أي ألقاب قرابة، ولا تستعمل المؤنث نهائياً. اسم المتحدث غير معروف: ممنوع تخمّن أو تخترع اسم، ولا تنادِه بأي اسم]"
@@ -1181,7 +1375,7 @@ if __name__ == "__main__":
     me = tg("getMe")["result"]; BOT_USERNAME = me["username"]; BOT_ID = me["id"]
     host = os.environ.get("RENDER_EXTERNAL_URL")
     if host:
-        print(tg("setWebhook", url=f"{host}/hook/{SECRET}", allowed_updates=["message", "callback_query", "my_chat_member"], drop_pending_updates=False))
+        print(tg("setWebhook", url=f"{host}/hook/{SECRET}", allowed_updates=["message", "callback_query", "my_chat_member", "poll_answer"], drop_pending_updates=False))
     srv = ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", 10000))), H)
     def _term(*a):
         global SHUTTING
