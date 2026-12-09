@@ -1,6 +1,16 @@
 import os, re, json, time, random, tempfile, threading, glob, signal, base64
+import datetime, html as _html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import requests, sys
+try:
+    from zoneinfo import ZoneInfo
+    GAZA_TZ = ZoneInfo("Asia/Gaza")
+except Exception:
+    GAZA_TZ = datetime.timezone(datetime.timedelta(hours=2))
+try:
+    import qbank as QB
+except Exception:
+    QB = None
 try: sys.stdout.reconfigure(line_buffering=True)
 except Exception: pass
 
@@ -180,22 +190,60 @@ def reg_group(chat, title, added_by=None, active=True):
     ucmd("HSET", "siraj:groups", chat, json.dumps(d, ensure_ascii=False))
 
 KNOWN = {}
+PENDU = {}   # chat -> {uid: pending message count}
+PU_TS = {}   # (chat, uid) -> last profile push to Redis
+
+def clean_full_name(u):
+    """Full display name: first + last, letters and spaces only."""
+    raw = ((u.get("first_name") or "") + " " + (u.get("last_name") or "")).strip()
+    n = EMOJI_RE.sub("", raw)
+    n = re.sub(r"[^\w\u0621-\u064A ]", "", n)
+    return re.sub(r"\s+", " ", n).strip() or clean_name(u.get("first_name")) or "مشارك"
+
+def track_user(m):
+    """Remember the writer: name, last-write time, total and weekly activity. Batched + throttled."""
+    chat = m["chat"]["id"]; u = m.get("from") or {}; uid = u.get("id")
+    if not uid or u.get("is_bot"): return
+    now = time.time()
+    if now - PU_TS.get((chat, uid), 0) > 300:
+        PU_TS[(chat, uid)] = now
+        nm = clean_full_name(u)
+        ucmd("HSET", f"siraj:pu:{chat}", uid, json.dumps({"name": nm, "last": int(now)}, ensure_ascii=False))
+        ucmd("HSET", f"siraj:an:{chat}", uid, nm)
+        ucmd("HDEL", f"siraj:joined:{chat}", uid)  # wrote at least once: no longer a silent newcomer
+    with PEND_LOCK:
+        d = PENDU.setdefault(chat, {})
+        d[uid] = d.get(uid, 0) + 1
+
 def count_msg(m):
     chat = m["chat"]["id"]
     if chat not in KNOWN:
         KNOWN[chat] = 1
         if ucmd("HEXISTS", "siraj:groups", chat) != 1: reg_group(chat, m["chat"].get("title"))
+    track_user(m)
     with PEND_LOCK:
         PEND[chat] = PEND.get(chat, 0) + 1
         due = sum(PEND.values()) >= 25 or time.time() - LAST_FLUSH[0] > 120
         if not due: return
         batch = dict(PEND); PEND.clear(); LAST_FLUSH[0] = time.time()
-    for c, n in batch.items(): ucmd("HINCRBY", "siraj:cnt", c, n)
+        ub = {c: dict(d) for c, d in PENDU.items()}; PENDU.clear()
+    for c, n in batch.items():
+        ucmd("HINCRBY", "siraj:cnt", c, n)
+        ucmd("HINCRBY", f"siraj:dayc:{c}", day_key(), n)
+        ucmd("EXPIRE", f"siraj:dayc:{c}", 4 * 86400)
+    for c, d in ub.items():
+        for u, n in d.items():
+            ucmd("HINCRBY", f"siraj:act:{c}", u, n)
+            ucmd("HINCRBY", f"siraj:actw:{c}:{week_key()}", u, n)
+            ucmd("EXPIRE", f"siraj:actw:{c}:{week_key()}", 10 * 86400)
 
 def flush_counts():
     with PEND_LOCK:
         batch = dict(PEND); PEND.clear(); LAST_FLUSH[0] = time.time()
+        ub = {c: dict(d) for c, d in PENDU.items()}; PENDU.clear()
     for c, n in batch.items(): ucmd("HINCRBY", "siraj:cnt", c, n)
+    for c, d in ub.items():
+        for u, n in d.items(): ucmd("HINCRBY", f"siraj:act:{c}", u, n)
 
 def stats_text():
     flush_counts()
@@ -790,7 +838,7 @@ def moderate(m):
     return False
 
 JOINED = {}
-INTRO = "السلام عليكم، أنا سراج. يرجى رفعي مشرفاً مع صلاحية حذف الرسائل حتى أعمل بشكل صحيح، وناديني باسمي متى احتجتم."
+INTRO = "السلام عليكم، أنا سراج. يرجى رفعي مشرفاً مع صلاحية حذف الرسائل حتى أعمل بشكل صحيح، وناديني باسمي متى احتجتم. عندي مسابقات ونقاط وفوازير وسؤال يومي وترتيب أسبوعي. اكتبوا «سراج أوامر» لقائمة الخدمات."
 def intro(chat):
     now = time.time()
     if now - JOINED.get(chat, 0) < 120: return
@@ -833,7 +881,10 @@ def on_message(m):
     if m.get("from", {}).get("is_bot") and not (m.get("from", {}).get("id") == 1087968824 and (m.get("sender_chat") or {}).get("id") == chat):  # anonymous group admins (GroupAnonymousBot) are real people: answer them. anti-loop: ignore other bots, but still delete their spam
         if m["chat"]["type"] in ("group", "supergroup") and not from_channel(m) and spam_msg(m): spam_action(m)
         return
-    for nm_ in m.get("new_chat_members", []) or []: JOIN_TS[(chat, nm_.get("id"))] = time.time()
+    for nm_ in m.get("new_chat_members", []) or []:
+        JOIN_TS[(chat, nm_.get("id"))] = time.time()
+        if not nm_.get("is_bot") and nm_.get("id"):
+            ucmd("HSET", f"siraj:joined:{chat}", nm_["id"], json.dumps({"name": clean_full_name(nm_), "ts": int(time.time())}, ensure_ascii=False))
     if OWNER_ID and m.get("from", {}).get("id") == OWNER_ID and (_st := (m.get("text") or "").strip().lower().split("@")[0].strip()) and (_st in ("/stats", "stats/") or (_st == "stats" and m["chat"]["type"] == "private")):
         return send_long(chat, stats_text())
     if m["chat"]["type"] in ("group", "supergroup"):
@@ -845,7 +896,12 @@ def on_message(m):
         if any(u.get("id") == BOT_ID for u in m.get("new_chat_members", [])): return intro(chat)
         if moderate(m): return
     text = m.get("text") or m.get("caption") or ""
-    if not text or not addressed(m): return
+    if not text: return
+    if m["chat"]["type"] in ("group", "supergroup") and check_open_answer(m): return
+    if not addressed(m):
+        try: maybe_auto_reply(m, text)
+        except Exception as e: print("autoq err", repr(e))
+        return
     if not allowed(chat, "msg", 300, 300): return  # anti-abuse ceiling only, never blocks normal chat
     q = strip_name(text)
     uid = m.get("from", {}).get("id", 0)
@@ -859,6 +915,12 @@ def on_message(m):
             if adm and UNMUTE_RE.search(q.strip()):
                 set_muted(chat, False); return send(chat, ack(chat, "unmute"), mid)
             return  # muted by an admin: stay quiet
+        if adm:
+            qn_ = _qn(q)
+            if POSTS_OFF_RE.search(qn_): set_setting(chat, "posts", "0"); return send(chat, "تم. أوقفت المنشورات التلقائية في هالمجموعة. لإرجاعها: شغل المنشورات.", mid)
+            if POSTS_ON_RE.search(qn_): set_setting(chat, "posts", "1"); return send(chat, "تم. رجعت المنشورات التلقائية.", mid)
+            if NUDGE_OFF_RE.search(qn_): set_setting(chat, "nudge", "0"); return send(chat, "تم. أوقفت النكز للأعضاء. لإرجاعه: شغل النكز.", mid)
+            if NUDGE_ON_RE.search(qn_): set_setting(chat, "nudge", "1"); return send(chat, "تم. رجع النكز للأعضاء.", mid)
     nm = clean_name(m.get("from", {}).get("first_name"))
     g = gender_of({"id": uid, "first_name": nm}, text)
     first = not is_met(chat, uid)
@@ -878,13 +940,16 @@ def on_message(m):
         welcome(chat)
         return
     if DEV_RE.search(_norm(q)) or DEV_RE.search(q): return human_send(chat, DEV_REPLY, mid)
+    if HELP_RE.search(_qn(q)): return send(chat, HELP_TEXT, mid)
     if quran_request(m, q): return
     if not private and contest_command(m, q, adm): return
+    if not private and riddle_command(m, q): return
+    if not private and oneq_command(m, q): return
     _sq = song_query(q)
     if _sq:
         if private or member_count(chat) <= 50: return do_song(chat, _sq, mid)  # songs: private chats and groups up to 50 members
         return human_send(chat, "هاي الخدمة مش متوفرة.", mid)
-    if not private and (GAMEREQ_RE.search(_norm(q)) or GAMEREQ_RE.search(q)): return human_send(chat, "هاي الخدمة مش متوفرة.", mid)
+    if not private and (GAMEREQ_RE.search(_norm(q)) or GAMEREQ_RE.search(q)): return human_send(chat, "عندي مسابقات وأسئلة وفوازير. اكتب: مسابقة 10 (للمشرف)، أو سؤال، أو فزورة.", mid)
     if urls:
         if member_count(chat) > 20: return  # video downloads only in groups of 20 members or fewer
         return do_video(chat, urls[0], mid)
@@ -1068,19 +1133,39 @@ QBANK = [
  ("كم عدد ألوان قوس قزح؟", ["5", "6", "7", "8"], 2),
  ("كم عدد أيام السنة الميلادية العادية؟", ["360", "364", "365", "366"], 2),
 ]
+if QB and QB.ALL_Q: QBANK = QB.ALL_Q
 CONTESTS = {}   # chat -> dict
-POLLS = {}      # poll_id -> (chat, correct_idx)
+POLLS = {}      # poll_id -> dict(chat, ci, first, dq, date)
 CONTEST_LOCK = threading.Lock()
 START_RE = re.compile(r"(?<![\u0621-\u064A])مسابق[هة](?![\u0621-\u064A])")
 STOP_RE = re.compile(r"(?:وقف|اوقف|الغ|الغي|انه|انهي|اقفل|كفايه|خلص)\w*")
 
-def contest_start(chat, mid, n):
+def send_html(chat, text, reply_to=None):
+    kw = dict(chat_id=chat, text=noemo(text)[:4000], parse_mode="HTML", disable_web_page_preview=True)
+    if reply_to: kw["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
+    return tg("sendMessage", **kw)
+
+def mention(uid, name):
+    return '<a href="tg://user?id=%s">%s</a>' % (uid, _html.escape(str(name or "مشارك")))
+
+def add_points(chat, uid, name, n=1):
+    if name: ucmd("HSET", f"siraj:an:{chat}", uid, name)
+    return ucmd("HINCRBY", f"siraj:pts:{chat}", uid, n)
+
+def get_points(chat, uid):
+    r = ucmd("HGET", f"siraj:pts:{chat}", uid)
+    try: return int(r) if r else 0
+    except Exception: return 0
+
+def contest_start(chat, mid, n, cat=None):
     with CONTEST_LOCK:
         if chat in CONTESTS:
             return send(chat, "هناك مسابقة جارية الآن في هذه المجموعة.", mid)
-        qs = random.sample(QBANK, min(n, len(QBANK)))
-        CONTESTS[chat] = {"scores": {}, "names": {}, "stop": False, "total": len(qs)}
-    send(chat, "تبدأ الآن مسابقة من %d أسئلة. لكل سؤال 25 ثانية، ولكل إجابة صحيحة نقطة. بالتوفيق للجميع." % len(qs))
+        bank = QB.CATS.get(cat, QBANK) if (QB and cat) else QBANK
+        qs = random.sample(bank, min(n, len(bank)))
+        CONTESTS[chat] = {"scores": {}, "names": {}, "fast": {}, "stop": False, "total": len(qs)}
+    title = ("مسابقة %s" % cat) if cat else "مسابقة منوعات"
+    send(chat, "تبدأ الآن %s من %d أسئلة.\nلكل سؤال 25 ثانية، ولكل إجابة صحيحة نقطة، وصاحب أسرع إجابة صحيحة في كل سؤال يأخذ نقطتين.\nبالتوفيق للجميع." % (title, len(qs)))
     threading.Thread(target=contest_run, args=(chat, qs), daemon=False).start()
 
 def contest_run(chat, qs):
@@ -1093,36 +1178,74 @@ def contest_run(chat, qs):
             o2 = [opts[k] for k in order]; ci2 = order.index(ci)
             r = tg("sendPoll", chat_id=chat, question="السؤال %d من %d: %s" % (i + 1, len(qs), q), options=o2, type="quiz",
                    correct_option_id=ci2, is_anonymous=False, open_period=25)
-            if r.get("ok"): POLLS[r["result"]["poll"]["id"]] = (chat, ci2)
+            if r.get("ok"): POLLS[r["result"]["poll"]["id"]] = {"chat": chat, "ci": ci2, "first": False}
             else:
                 print("poll fail", r.get("description")); send(chat, "تعذر إرسال السؤال. تأكد أن لدي صلاحية إرسال الاستطلاعات."); break
             for _ in range(32):
                 time.sleep(1)
                 if CONTESTS.get(chat, {}).get("stop"): break
-        c = CONTESTS.get(chat) or {}
-        sc = sorted(c.get("scores", {}).items(), key=lambda kv: -kv[1])
-        if not sc: msg = "انتهت المسابقة. لم تُسجَّل إجابات صحيحة."
-        else:
-            medals = ["الأول", "الثاني", "الثالث"]
-            lines = ["انتهت المسابقة. النتائج النهائية:"]
-            for j, (u, s) in enumerate(sc[:3]):
-                lines.append("المركز %s: %s بـ %d من %d" % (medals[j], c["names"].get(u, "مشارك"), s, c.get("total", 0)))
-            lines.append("مبارك للفائزين وشكراً لجميع المشاركين.")
-            msg = "\n".join(lines)
-        send(chat, msg)
+        finish_contest(chat)
     except Exception as e: print("contest err", repr(e))
     finally:
         with CONTEST_LOCK: CONTESTS.pop(chat, None)
 
+def finish_contest(chat):
+    c = CONTESTS.get(chat) or {}
+    sc = sorted(c.get("scores", {}).items(), key=lambda kv: -kv[1])
+    if not sc:
+        return send(chat, "انتهت المسابقة. لم تُسجَّل إجابات صحيحة.")
+    uid1, s1 = sc[0]
+    name1 = c["names"].get(uid1, "مشارك")
+    medals = ["الثاني", "الثالث"]
+    g = gender_of({"id": uid1, "first_name": name1}, "")
+    hero = "بطلة" if g == "f" else "بطل"
+    lines = ["انتهت فعالية المسابقة، والنتائج النهائية:", ""]
+    lines.append("الفائز الأول: %s" % mention(uid1, name1))
+    extra = "، منها %d بأسرع إجابة" % c["fast"][uid1] if c.get("fast", {}).get(uid1) else ""
+    lines.append("أجاب على %d من %d أسئلة بشكل صحيح%s." % (s1, c.get("total", 0), extra))
+    for j, (u, s) in enumerate(sc[1:3]):
+        lines.append("المركز %s: %s بـ %d إجابات صحيحة" % (medals[j], mention(u, c["names"].get(u, "مشارك")), s))
+    lines.append("")
+    lines.append("ألف مبروك يا %s، فوز مستحق ومنافسة قوية." % hero)
+    total = get_points(chat, uid1)
+    if total: lines.append("رصيدك الآن %d نقطة في مسابقات المجموعة." % total)
+    lines.append("شكراً لكل من شارك. الفعالية القادمة قريباً بإذن الله.")
+    r = send_html(chat, "\n".join(lines))
+    try:
+        if r.get("ok") and r["result"].get("message_id"):
+            tg("pinChatMessage", chat_id=chat, message_id=r["result"]["message_id"], disable_notification=True)
+    except Exception: pass
+
 def on_poll_answer(pa):
     ent = POLLS.get(pa.get("poll_id"))
     if not ent: return
-    chat, ci = ent
-    c = CONTESTS.get(chat)
+    chat, ci = ent["chat"], ent["ci"]
     u = pa.get("user") or {}
-    if not c or not u.get("id") or ci not in (pa.get("option_ids") or []): return
-    c["scores"][u["id"]] = c["scores"].get(u["id"], 0) + 1
-    c["names"][u["id"]] = clean_name(u.get("first_name")) or u.get("first_name") or "مشارك"
+    uid = u.get("id")
+    if not uid or ci not in (pa.get("option_ids") or []): return
+    nm = clean_full_name(u)
+    if ent.get("dq"):  # سؤال اليوم / سؤال سريع: أول إجابة صحيحة تُعلن فوراً
+        if not ent.get("first"):
+            ent["first"] = True
+            uset(f"siraj:dq:{chat}", json.dumps({"uid": uid, "name": nm}, ensure_ascii=False), ex=3 * 86400)
+            add_points(chat, uid, nm, 1)
+            send_html(chat, "إجابة صحيحة، وأول واحد: %s. أحسنت." % mention(uid, nm))
+        return
+    c = CONTESTS.get(chat)
+    if not c: return
+    bonus = not ent.get("first")
+    if bonus: ent["first"] = True
+    if bonus: c["fast"][uid] = c["fast"].get(uid, 0) + 1
+    pts = 2 if bonus else 1
+    c["scores"][uid] = c["scores"].get(uid, 0) + pts
+    c["names"][uid] = nm
+    add_points(chat, uid, nm, pts)
+
+def contest_cat(qn):
+    if not QB: return None
+    for w, c in QB.CAT_WORDS.items():
+        if re.search(r"(?<![ء-ي])" + re.escape(_qn(w)) + r"(?![ء-ي])", qn): return c
+    return None
 
 def contest_command(m, q, adm):
     """Returns True if handled."""
@@ -1130,12 +1253,287 @@ def contest_command(m, q, adm):
     qn = _qn(q)
     if not START_RE.search(qn): return False
     if not adm:
-        send(chat, "المسابقات يبدؤها مشرفو المجموعة فقط.", mid); return True
+        send(chat, "المسابقات الكاملة يبدؤها مشرفو المجموعة فقط. جرّب: سؤال، أو فزورة.", mid); return True
     if chat in CONTESTS and STOP_RE.search(qn):
         CONTESTS[chat]["stop"] = True; send(chat, "تم إيقاف المسابقة.", mid); return True
     nm = re.search(r"(\d{1,2})", qn)
-    n = max(3, min(15, int(nm.group(1)))) if nm else 5
-    contest_start(chat, mid, n); return True
+    n = max(3, min(20, int(nm.group(1)))) if nm else 7
+    contest_start(chat, mid, n, contest_cat(qn)); return True
+
+ONEQ_RE = re.compile(r"(?<![\u0621-\u064A])(?:س[وؤ]ال|تحدي)(?![\u0621-\u064A])")
+def oneq_command(m, q):
+    """سؤال سريع واحد، متاح للجميع."""
+    chat = m["chat"]["id"]; mid = m["message_id"]
+    if not QB: return False
+    qn = _qn(q)
+    if not ONEQ_RE.search(qn): return False
+    if chat in CONTESTS: return False
+    if not allowed(chat, "oneq", 4):
+        send(chat, "كثرت الأسئلة بوقت قصير. استنوا شوي وارجعوا.", mid); return True
+    cat = contest_cat(qn)
+    bank = QB.CATS.get(cat, QB.ALL_Q) if cat else QB.ALL_Q
+    q2, opts, ci = random.choice(bank)
+    order = list(range(4)); random.shuffle(order)
+    o2 = [opts[k] for k in order]; ci2 = order.index(ci)
+    r = tg("sendPoll", chat_id=chat, question="سؤال سريع: " + q2, options=o2, type="quiz",
+           correct_option_id=ci2, is_anonymous=False, open_period=60)
+    if r.get("ok"):
+        POLLS[r["result"]["poll"]["id"]] = {"chat": chat, "ci": ci2, "first": False, "dq": True}
+    else:
+        send(chat, "تعذر إرسال السؤال.", mid)
+    return True
+
+RIDDLE_RE = re.compile(r"(?<![\u0621-\u064A])(?:فزورة|فزوره|لغز|حزورة|حزوره)(?![\u0621-\u064A])")
+RIDDLE_ST = {}   # chat -> {"alts": [...], "exp": ts}
+def riddle_command(m, q):
+    chat = m["chat"]["id"]; mid = m["message_id"]
+    qn = _qn(q)
+    if not RIDDLE_RE.search(qn) or not QB: return False
+    if chat in RIDDLE_ST and time.time() < RIDDLE_ST[chat]["exp"]:
+        return True
+    if not allowed(chat, "riddle", 6):
+        send(chat, "فوازير كثيرة بوقت قصير. خذوا نفساً وارجعوا.", mid); return True
+    r, ans, alts = random.choice(QB.RIDDLES2)
+    st = {"alts": [_qn(a) for a in [ans] + alts], "exp": time.time() + 120}
+    RIDDLE_ST[chat] = st
+    send(chat, "فزورة: " + r + "\nأول واحد يكتب الجواب الصحيح بيكسب نقطة.")
+    threading.Thread(target=riddle_timeout, args=(chat, st, ans), daemon=True).start()
+    return True
+
+def riddle_timeout(chat, st, ans):
+    time.sleep(122)
+    if RIDDLE_ST.get(chat) is st:
+        RIDDLE_ST.pop(chat, None)
+        send(chat, "انتهى الوقت. الجواب كان: %s." % ans)
+
+def check_open_answer(m):
+    """جواب على فزورة جارية من رسالة عادية غير موجهة لسراج."""
+    chat = m["chat"]["id"]
+    st = RIDDLE_ST.get(chat)
+    if not st or time.time() > st["exp"]: return False
+    t = _qn(m.get("text") or m.get("caption") or "")
+    if not t or len(t) > 60: return False
+    if not any(a and a in t for a in st["alts"]): return False
+    RIDDLE_ST.pop(chat, None)
+    u = m.get("from") or {}
+    uid = u.get("id"); nm = clean_full_name(u)
+    if uid: add_points(chat, uid, nm, 1)
+    g = gender_of({"id": uid, "first_name": nm}, "")
+    send_html(chat, "إجابة صحيحة. الفائز بالفزورة: %s.\n%s" % (mention(uid, nm), "أحسنتِ." if g == "f" else "أحسنت."))
+    return True
+
+# ---------- scheduled posts, lurker nudges, engagement ----------
+def day_key(dt=None):
+    dt = dt or datetime.datetime.now(GAZA_TZ)
+    return dt.strftime("%Y-%m-%d")
+def week_key(dt=None):
+    dt = dt or datetime.datetime.now(GAZA_TZ)
+    iso = dt.isocalendar()
+    return "%d-%02d" % (iso[0], iso[1])
+
+SET_CACHE = {}
+def get_setting(chat, key, default="1"):
+    hit = SET_CACHE.get((chat, key))
+    if hit and time.time() - hit[0] < 600: return hit[1]
+    v = ucmd("HGET", f"siraj:set:{chat}", key)
+    v = default if v is None else str(v)
+    SET_CACHE[(chat, key)] = (time.time(), v)
+    return v
+def set_setting(chat, key, val):
+    SET_CACHE[(chat, key)] = (time.time(), val)
+    ucmd("HSET", f"siraj:set:{chat}", key, val)
+
+def active_groups():
+    groups = ucmd("HGETALL", "siraj:groups") or []
+    out = []
+    for i in range(0, len(groups) - 1, 2):
+        try: d = json.loads(groups[i + 1])
+        except Exception: continue
+        if d.get("active", True): out.append(groups[i])
+    return out
+
+def group_active_today(chat):
+    try: return int(ucmd("HGET", f"siraj:dayc:{chat}", day_key()) or 0) > 0
+    except Exception: return False
+
+def sched_done(chat, job):
+    return uget(f"siraj:sched:{chat}:{job}") == day_key()
+def sched_mark_done(chat, job):
+    uset(f"siraj:sched:{chat}:{job}", day_key(), ex=2 * 86400)
+
+def morning_post(chat):
+    doy = int(datetime.datetime.now(GAZA_TZ).strftime("%j"))
+    second = QB.HADITH[doy % len(QB.HADITH)] if doy % 2 == 0 else QB.MORNING_DUA[doy % len(QB.MORNING_DUA)]
+    send(chat, "\n".join(["صباح الخير يا أهل المجموعة.", "", QB.AYAT[doy % len(QB.AYAT)], second, "",
+                          "سؤال اليوم: أول إجابة صحيحة تأخذ نقطة وتُذكر في منشور المساء."]))
+    q2, opts, ci = random.choice(QB.ALL_Q)
+    order = list(range(4)); random.shuffle(order)
+    o2 = [opts[k] for k in order]; ci2 = order.index(ci)
+    r = tg("sendPoll", chat_id=chat, question="سؤال اليوم: " + q2, options=o2, type="quiz",
+           correct_option_id=ci2, is_anonymous=False)
+    if r.get("ok"):
+        POLLS[r["result"]["poll"]["id"]] = {"chat": chat, "ci": ci2, "first": False, "dq": True}
+    sched_mark_done(chat, "morning")
+
+def evening_post(chat):
+    doy = int(datetime.datetime.now(GAZA_TZ).strftime("%j"))
+    lines = ["مساء الخير يا أهل المجموعة.", ""]
+    raw = uget(f"siraj:dq:{chat}")
+    if raw:
+        try:
+            d = json.loads(raw)
+            lines += ["أول من أجاب على سؤال اليوم إجابة صحيحة: %s. أحسنت." % mention(d.get("uid"), d.get("name")), ""]
+        except Exception: pass
+    lines += [QB.FACTS[doy % len(QB.FACTS)], "", QB.EVENING_DUA[doy % len(QB.EVENING_DUA)], "",
+              "للمسابقات: اكتبوا «مسابقة 10» (للمشرفين)، أو «سؤال»، أو «فزورة»."]
+    send_html(chat, "\n".join(lines))
+    ucmd("DEL", f"siraj:dq:{chat}")
+    sched_mark_done(chat, "evening")
+
+def weekly_post(chat):
+    rows = ucmd("HGETALL", f"siraj:actw:{chat}:{week_key()}") or []
+    pts = ucmd("HGETALL", f"siraj:pts:{chat}") or []
+    if not rows and not pts: return
+    an = ucmd("HGETALL", f"siraj:an:{chat}") or []
+    names = {an[i]: an[i + 1] for i in range(0, len(an) - 1, 2)}
+    medals = ["الأول", "الثاني", "الثالث"]
+    lines = ["ملخص الأسبوع في المجموعة:", ""]
+    act = sorted(((rows[i], int(rows[i + 1])) for i in range(0, len(rows) - 1, 2)), key=lambda kv: -kv[1])[:3]
+    if act:
+        lines.append("الأكثر تفاعلاً هذا الأسبوع:")
+        for j, (u, n) in enumerate(act):
+            lines.append("%s: %s بـ %d رسالة" % (medals[j], mention(u, names.get(u, "عضو")), n))
+    tops = sorted(((pts[i], int(pts[i + 1])) for i in range(0, len(pts) - 1, 2)), key=lambda kv: -kv[1])[:3]
+    if tops:
+        if act: lines.append("")
+        lines.append("أعلى نقاط في المسابقات:")
+        for j, (u, n) in enumerate(tops):
+            lines.append("%s: %s بـ %d نقطة" % (medals[j], mention(u, names.get(u, "عضو")), n))
+    lines += ["", "أسبوع موفق للجميع، واستمروا."]
+    send_html(chat, "\n".join(lines))
+    sched_mark_done(chat, "weekly")
+
+NUDGE_LINES_M = ["الو وينك يا %s؟ اشتقنا لكلامك في المجموعة. تعال شاركنا.",
+                 "%s، صامت من زمان. مالك؟ احكي معنا شوي، المجموعة حلوة بأهلها.",
+                 "وينك يا %s؟ مر وقت على آخر كلمة لك. نورت لو شاركت.",
+                 "%s، نفتقد كلامك هنا. ارجع احكي معنا."]
+NUDGE_LINES_F = ["الو وينك يا %s؟ اشتقنا لكلامك في المجموعة. تعالي شاركينا.",
+                 "%s، صامتة من زمان. مالك؟ احكي معنا شوي، المجموعة حلوة بأهلها.",
+                 "وينك يا %s؟ مر وقت على آخر كلمة لك. نورتي لو شاركت.",
+                 "%s، نفتقد كلامك هنا. ارجعي احكي معنا."]
+
+def nudge_lurkers(chat):
+    """نكز ودود لعضوين كحد أقصى يومياً: من كتب سابقاً وغاب 5 أيام، أو انضم قبل يومين ولم يكتب أبداً."""
+    if not group_active_today(chat): return
+    now = time.time()
+    cands = {}
+    pu = ucmd("HGETALL", f"siraj:pu:{chat}") or []
+    for i in range(0, len(pu) - 1, 2):
+        try: d = json.loads(pu[i + 1])
+        except Exception: continue
+        if now - d.get("last", 0) > 5 * 86400: cands[pu[i]] = d.get("name") or "عضو"
+    jo = ucmd("HGETALL", f"siraj:joined:{chat}") or []
+    for i in range(0, len(jo) - 1, 2):
+        try: d = json.loads(jo[i + 1])
+        except Exception: continue
+        if now - d.get("ts", 0) > 2 * 86400: cands.setdefault(jo[i], d.get("name") or "عضو")
+    if not cands:
+        sched_mark_done(chat, "nudge"); return
+    nj = ucmd("HGETALL", f"siraj:nj:{chat}") or []
+    recent = set()
+    for i in range(0, len(nj) - 1, 2):
+        try:
+            if now - float(nj[i + 1] or 0) < 4 * 86400: recent.add(nj[i])
+        except Exception: pass
+    picks = []
+    for uid, nm in cands.items():
+        if len(picks) >= 2: break
+        if uid in recent: continue
+        try:
+            if is_admin(chat, int(uid)): continue
+        except Exception: continue
+        picks.append((uid, nm))
+    for uid, nm in picks:
+        g = gender_of({"id": int(uid), "first_name": nm}, "")
+        line = random.choice(NUDGE_LINES_F if g == "f" else NUDGE_LINES_M)
+        send_html(chat, line % mention(uid, nm))
+        ucmd("HSET", f"siraj:nj:{chat}", uid, str(int(now)))
+        time.sleep(3)
+    sched_mark_done(chat, "nudge")
+
+def scheduler_loop():
+    time.sleep(20)
+    while True:
+        try:
+            now = datetime.datetime.now(GAZA_TZ)
+            if QB:
+                for chat in active_groups():
+                    if is_muted(chat): continue
+                    if get_setting(chat, "posts", "1") != "0":
+                        if now.hour == 8 and now.minute >= 5 and not sched_done(chat, "morning"):
+                            try: morning_post(chat)
+                            except Exception as e: print("morning err", chat, repr(e))
+                        if now.hour == 20 and now.minute >= 5 and not sched_done(chat, "evening"):
+                            try: evening_post(chat)
+                            except Exception as e: print("evening err", chat, repr(e))
+                        if now.weekday() == 4 and now.hour == 17 and not sched_done(chat, "weekly"):
+                            try: weekly_post(chat)
+                            except Exception as e: print("weekly err", chat, repr(e))
+                    if get_setting(chat, "nudge", "1") != "0" and now.hour == 13 and not sched_done(chat, "nudge"):
+                        try: nudge_lurkers(chat)
+                        except Exception as e: print("nudge err", chat, repr(e))
+        except Exception as e: print("sched err", repr(e))
+        time.sleep(60)
+
+def keepalive_loop():
+    host = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
+    if not host: return
+    time.sleep(120)
+    while True:
+        try: requests.get(host + "/", timeout=10)
+        except Exception: pass
+        time.sleep(600)
+
+# ---------- auto-answering group questions (with strict throttling) ----------
+GHINT = {"f": "أنثى: خاطبها بصيغة المؤنث العادية (إنتِ، تعبانة) بدون أي كشكشة، يعني ممنوع «كي» بآخر الكلمات (قل بدك وعندك وعليك مش بدّكي وعندكي وعليكي)",
+         "m": "ذكر: خاطبه بصيغة المذكر (إنتَ، بدَّك، تعبان)",
+         "": "الجنس غير معروف: خاطبه بصيغة المذكر افتراضياً (إنتَ، بدّك، عندك) وبدون أي ألقاب قرابة، ولا تستعمل المؤنث نهائياً"}
+AUTOQ_RE = re.compile(r"[؟?]\s*$")
+
+def maybe_auto_reply(m, text):
+    """رد تلقائي على الأسئلة الموجهة للمجموعة حتى بدون مناداة سراج، بحد أقصى 4 بالساعة للمجموعة."""
+    chat = m["chat"]["id"]
+    if m["chat"]["type"] not in ("group", "supergroup"): return
+    if not AUTOQ_RE.search(text.strip()): return
+    t = text.strip()
+    if len(t) < 10 or has_link(m) or is_forward(m) or is_profane(t) or is_rude(t): return
+    rp = m.get("reply_to_message")
+    if rp and rp.get("from", {}).get("id") != BOT_ID: return  # حوار بين الأعضاء، مش سؤال للمجموعة
+    if is_muted(chat) or not allowed(chat, "autoq", 4, 3600): return
+    u = m.get("from") or {}; uid = u.get("id", 0)
+    nm = clean_name(u.get("first_name"))
+    g = gender_of({"id": uid, "first_name": nm}, text)
+    first = not is_met(chat, uid)
+    who = ("[المتحدث: %s، %s]" % (nm, GHINT[g])) if (first and nm) else ("[المتحدث: %s]" % GHINT[g])
+    t2 = ai_reply(chat, strip_name(text), who=who, uid=uid, fem=(g == "f"))
+    if not t2: return
+    out = finalize_reply(chat, uid, nm, t2, first)
+    human_send(chat, kas(out) if g == "f" else masc(out), m["message_id"])
+
+# ---------- settings + help ----------
+POSTS_OFF_RE = re.compile(r"(وقف|اوقف|طفي|عطل|الغ|الغي|بطل).*(منشورات|بوستات|النشر التلقائي|النشر)")
+POSTS_ON_RE = re.compile(r"(شغل|فعل|رجع|ارجع).*(منشورات|بوستات|النشر التلقائي|النشر)")
+NUDGE_OFF_RE = re.compile(r"(وقف|اوقف|طفي|عطل|الغ|الغي|بطل).*(نكز|المنكز)")
+NUDGE_ON_RE = re.compile(r"(شغل|فعل|رجع|ارجع).*(نكز|المنكز)")
+HELP_RE = re.compile(r"(?<![\u0621-\u064A])(اوامر|الاوامر|الأوامر|شو بتعمل|شو بتعرف تعمل|مميزات|خدماتك)(?![\u0621-\u064A])")
+HELP_TEXT = ("أنا سراج. هاي أهم خدماتي:\n"
+             "- المسابقات: «مسابقة 10» للمشرفين، ومع فئة مثل «مسابقة دينية 8». أسرع إجابة صحيحة بكل سؤال نقطتين.\n"
+             "- سؤال سريع: اكتب «سؤال» للجميع، وأول إجابة صحيحة تُعلن فوراً.\n"
+             "- فزورة: اكتب «فزورة» وأول جواب صحيح بيكسب نقطة.\n"
+             "- القرآن: «سورة الكهف» أو «آية الكرسي» صوت بتلاوة العفاسي.\n"
+             "- الأخبار: اسألني «شو آخر الأخبار؟».\n"
+             "- النقاط وترتيب الأسبوع بيتلخص كل جمعة، وفي سؤال يومي الصبح ومنشور مسائي.\n"
+             "- المشرف يتحكم بالمنشورات التلقائية بـ «وقف المنشورات» و«شغل المنشورات»، وبالنكز بـ «وقف النكز» و«شغل النكز».")
 
 # ---------- Siraj Android app endpoint ----------
 APP_WHO = "[المتحدث: الجنس غير معروف: خاطبه بصيغة المذكر افتراضياً (إنتَ، بدّك، عندك) وبدون أي ألقاب قرابة، ولا تستعمل المؤنث نهائياً. اسم المتحدث غير معروف: ممنوع تخمّن أو تخترع اسم، ولا تنادِه بأي اسم]"
@@ -1376,6 +1774,8 @@ if __name__ == "__main__":
     host = os.environ.get("RENDER_EXTERNAL_URL")
     if host:
         print(tg("setWebhook", url=f"{host}/hook/{SECRET}", allowed_updates=["message", "callback_query", "my_chat_member", "poll_answer"], drop_pending_updates=False))
+    threading.Thread(target=scheduler_loop, daemon=True).start()
+    threading.Thread(target=keepalive_loop, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", 10000))), H)
     def _term(*a):
         global SHUTTING
