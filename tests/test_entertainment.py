@@ -1,5 +1,8 @@
 """Offline Telegram regression checks; no real token or Telegram requests."""
 import os
+import io
+import json
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -37,14 +40,63 @@ class Entertainment(unittest.TestCase):
         self.assertIsNone(bot.tg_image_request("كيف بعمل تصميم؟"))
 
     def test_surprise_image_private_and_addressed_group(self):
-        with patch.object(bot, "do_image") as handler:
+        def post(url, data, files, timeout):
+            self.assertTrue(url.endswith("/sendPhoto"))
+            self.assertEqual(data["chat_id"], -91)
+            self.assertEqual(json.loads(data["reply_parameters"])["message_id"], 12)
+            self.assertIn("مولّدة مسبقاً", data["caption"])
+            self.assertIn(Path(files["photo"].name).name, bot.SURPRISE_ART)
+            with Image.open(files["photo"]) as image:
+                self.assertEqual((image.format, image.size), ("JPEG", (768, 768)))
+                image.verify()
+            class Response:
+                def json(self):
+                    return {"ok": True}
+            return Response()
+        with patch.object(bot.requests, "post", side_effect=post) as stub, patch.object(bot.requests, "get") as provider:
             for text, chat_type in [("بدي صورة من ذوقك", "private"),
                                     ("سراج بدي صورة من ذوقك", "supergroup")]:
                 bot.on_message(msg(text, chat_type))
-                chat, idea, mid, design = handler.call_args.args
-                self.assertEqual((chat, mid, design), (-91, 12, False))
-                self.assertIn(idea, bot.ART_IDEAS)
-            self.assertEqual(handler.call_count, 2)
+            self.assertEqual(stub.call_count, 2)
+            provider.assert_not_called()
+        for name in bot.SURPRISE_ART:
+            with Image.open(Path(bot.SURPRISE_DIR) / name) as image:
+                self.assertEqual((image.format, image.size), ("JPEG", (768, 768)))
+                image.verify()
+
+    def test_surprise_api_rejection(self):
+        with patch.object(bot, "upload", return_value={"ok": False, "error_code": 403}), patch.object(bot.requests, "get") as provider:
+            bot.on_message(msg("بدي صورة من ذوقك", "private"))
+            self.assertIn("ما قدرت أبعثها", bot.tg.call_args.kwargs["text"])
+            provider.assert_not_called()
+
+    def test_custom_rate_limit_is_not_a_telegram_error(self):
+        class Limited:
+            status_code = 402
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+        with patch.object(bot.requests, "get", return_value=Limited()) as fetch, patch.object(bot, "upload") as upload:
+            bot.on_message(msg("بدي صورة غروب على البحر", "private"))
+            self.assertIn("بعد دقيقة", bot.tg.call_args.kwargs["text"])
+            self.assertFalse(fetch.call_args.kwargs["allow_redirects"])
+            upload.assert_not_called()
+
+    def test_custom_success_and_telegram_failure_are_distinguishable(self):
+        buf = io.BytesIO()
+        Image.new("RGB", (16, 16), "blue").save(buf, "PNG")
+        class Photo:
+            status_code = 200
+            headers = {"Content-Type": "image/png"}
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def iter_content(self, size): return [buf.getvalue()]
+        with patch.object(bot.requests, "get", return_value=Photo()), patch.object(bot, "upload", return_value={"ok": True}) as upload:
+            self.assertTrue(bot.do_image(-91, "غروب على البحر", 12)["ok"])
+            self.assertEqual(upload.call_args.args[:3], ("sendPhoto", "photo", -91))
+            self.assertFalse(Path(upload.call_args.args[3]).exists())
+            upload.return_value = {"ok": False, "error_code": 403}
+            bot.do_image(-91, "غروب على البحر", 12)
+            self.assertIn("ولّدت الصورة بس ما قدرت أبعثها", bot.tg.call_args.kwargs["text"])
 
     def test_arabic_card(self):
         def upload(method, field, chat, path, reply, **kw):
@@ -87,7 +139,7 @@ class Entertainment(unittest.TestCase):
         with patch.object(bot.requests, "get", side_effect=TimeoutError), patch.object(bot, "upload") as up:
             bot.do_image(-91, "سماء زرقاء", 12)
             up.assert_not_called()
-            self.assertIn("مش متاح", bot.tg.call_args.kwargs["text"])
+            self.assertIn("ما قدرت أولّد الصورة", bot.tg.call_args.kwargs["text"])
 
 
 if __name__ == "__main__":

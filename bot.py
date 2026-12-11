@@ -579,11 +579,8 @@ CARD_PREFIX = re.compile(r"^(?:بعبارة|بعباره|عبارة|عباره|�
 SUBJECT_PREFIX = re.compile(r"^(?:لي|لنا|عن)(?:\s+|$)")
 DEFAULT_CARD = "كل يوم فرصة لبداية جديدة."
 ART_SURPRISE_RE = re.compile(r"(?:من ذوقك|على ذوقك|من اختيارك|على اختيارك|اختارلي|فاجئني)(?:\s+لو سمحت)?")
-ART_IDEAS = (
-    "Watercolor illustration of a calm sea at golden hour, with warm orange light and distant sailboats",
-    "Illustration of a quiet olive grove under a clear starry sky with a crescent moon",
-    "Watercolor landscape of a mountain lake surrounded by wildflowers at sunrise",
-)
+SURPRISE_DIR = os.path.join(FONT_DIR, "surprise")
+SURPRISE_ART = ("sea-sunset.jpg", "olive-night.jpg", "mountain-lake.jpg")
 
 def tg_image_request(q):
     """Match an explicit request without changing or guessing its text."""
@@ -598,7 +595,7 @@ def tg_image_request(q):
         subject = CARD_PREFIX.sub("", subject, count=1).strip(' «»"')
         return ("card", subject or DEFAULT_CARD, False)
     if not design and (not subject or ART_SURPRISE_RE.fullmatch(_qn(subject))):
-        subject = random.choice(ART_IDEAS)
+        return ("surprise", None, False)
     return ("img", subject, design)
 
 def do_card(chat, text, mid):
@@ -620,40 +617,82 @@ def do_card(chat, text, mid):
 
 ART_SEM = threading.BoundedSemaphore(1)
 
-def do_image(chat, subject, mid, design=False):
+class ImageProviderError(RuntimeError):
+    def __init__(self, reason, status=None):
+        super().__init__(reason)
+        self.reason = reason
+        self.status = status
+
+
+def do_surprise(chat, mid):
+    if not allowed(chat, "img", 2):
+        return send(chat, "طلبات الصور كثيرة. جرّب بعد شوي.", mid)
+    path = os.path.join(SURPRISE_DIR, random.choice(SURPRISE_ART))
+    try:
+        result = upload("sendPhoto", "photo", chat, path, mid,
+                        caption="صورة من ذوق سراج، مولّدة مسبقاً بالذكاء الاصطناعي")
+        if result.get("ok"):
+            return result
+        print("image delivery rejected", "surprise", result.get("error_code"))
+    except Exception as e:
+        print("image delivery failed", "surprise", type(e).__name__)
+    return send(chat, "اخترت الصورة بس ما قدرت أبعثها على تلغرام هسا. جرّب بعد شوي.", mid)
+
+
+def fetch_generated_image(prompt, raw):
     from urllib.parse import quote
+    url = "https://image.pollinations.ai/prompt/" + quote(prompt, safe="")
+    params = {"width": 768, "height": 768, "nologo": "true", "safe": "true", "seed": random.randrange(1, 1000000)}
+    with requests.get(url, params=params, timeout=(6, 30), stream=True, allow_redirects=False) as response:
+        if response.status_code in (402, 429):
+            raise ImageProviderError("rate_limit", response.status_code)
+        if response.status_code != 200:
+            raise ImageProviderError("http_error", response.status_code)
+        if response.headers.get("Content-Type", "").split(";")[0] not in ("image/jpeg", "image/png", "image/webp"):
+            raise ImageProviderError("unexpected_format", response.status_code)
+        size = 0
+        with open(raw, "wb") as out:
+            deadline = time.monotonic() + 25
+            for chunk in response.iter_content(65536):
+                size += len(chunk)
+                if size > 7_000_000 or time.monotonic() > deadline:
+                    raise ImageProviderError("response_limit")
+                out.write(chunk)
+
+
+def do_image(chat, subject, mid, design=False):
     from PIL import Image
     if not subject or len(subject) > 200 or URL_RE.search(subject):
         return send(chat, "اكتب وصف قصير للصورة من غير روابط. مثال: صورة غروب على البحر.", mid)
     if not allowed(chat, "img", 2) or not ART_SEM.acquire(blocking=False):
-        return send(chat, "في طلب صور شغّال هسا. جرّب بعد شوي.", mid)
+        return send(chat, "طلبات الصور كثيرة هسا. جرّب بعد شوي.", mid)
     try:
-        prompt = ("clean graphic design, " if design else "") + subject
-        url = "https://image.pollinations.ai/prompt/" + quote(prompt, safe="")
-        params = {"width": 768, "height": 768, "nologo": "true", "safe": "true", "seed": random.randrange(1, 1000000)}
         with tempfile.TemporaryDirectory() as folder:
             raw = os.path.join(folder, "source")
-            with requests.get(url, params=params, timeout=(6, 30), stream=True, allow_redirects=False) as response:
-                if response.status_code != 200 or response.headers.get("Content-Type", "").split(";")[0] not in ("image/jpeg", "image/png", "image/webp"):
-                    raise RuntimeError("image provider unavailable")
-                size = 0
-                with open(raw, "wb") as out:
-                    deadline = time.monotonic() + 25
-                    for chunk in response.iter_content(65536):
-                        size += len(chunk)
-                        if size > 7_000_000 or time.monotonic() > deadline:
-                            raise RuntimeError("image response limit")
-                        out.write(chunk)
             path = os.path.join(folder, "siraj.jpg")
-            with Image.open(raw, formats=("JPEG", "PNG", "WEBP")) as img:
-                if img.width * img.height > 5_000_000:
-                    raise RuntimeError("image size limit")
-                img.convert("RGB").save(path, "JPEG", quality=88)
-            if not upload("sendPhoto", "photo", chat, path, mid, caption="صورة مولّدة بالذكاء الاصطناعي").get("ok"):
-                raise RuntimeError("Telegram rejected image")
-    except Exception as e:
-        print("image fail", type(e).__name__)
-        send(chat, "توليد الصور مش متاح هسا. بطاقة بعبارتك بتقدر تطلبها: بطاقة صباح الخير.", mid)
+            try:
+                prompt = ("clean graphic design, " if design else "") + subject
+                fetch_generated_image(prompt, raw)
+                with Image.open(raw, formats=("JPEG", "PNG", "WEBP")) as img:
+                    if img.width * img.height > 5_000_000:
+                        raise ImageProviderError("size_limit")
+                    img.convert("RGB").save(path, "JPEG", quality=88)
+            except ImageProviderError as e:
+                print("image provider failed", e.reason, e.status)
+                if e.reason == "rate_limit":
+                    return send(chat, "مولّد الصور عليه ضغط هسا. جرّب وصفك مرة ثانية بعد دقيقة، أو اكتب «صورة من ذوقك» لصورة جاهزة.", mid)
+                return send(chat, "ما قدرت أولّد الصورة هسا. جرّب لاحقاً، أو اكتب «صورة من ذوقك» لصورة جاهزة.", mid)
+            except Exception as e:
+                print("image source failed", type(e).__name__)
+                return send(chat, "ما قدرت أولّد الصورة هسا. جرّب لاحقاً، أو اكتب «صورة من ذوقك» لصورة جاهزة.", mid)
+            try:
+                result = upload("sendPhoto", "photo", chat, path, mid, caption="صورة مولّدة بالذكاء الاصطناعي")
+                if result.get("ok"):
+                    return result
+                print("image delivery rejected", "custom", result.get("error_code"))
+            except Exception as e:
+                print("image delivery failed", "custom", type(e).__name__)
+            return send(chat, "ولّدت الصورة بس ما قدرت أبعثها على تلغرام هسا. جرّب بعد شوي.", mid)
     finally:
         ART_SEM.release()
 
@@ -1114,6 +1153,7 @@ def on_message(m):
     _ir = tg_image_request(q)
     if _ir:
         if _ir[0] == "card": return do_card(chat, _ir[1], mid)
+        if _ir[0] == "surprise": return do_surprise(chat, mid)
         return do_image(chat, _ir[1], mid, _ir[2])
     if quran_request(m, q): return
     audio = audio_request(q)
@@ -1712,7 +1752,7 @@ HELP_TEXT = ("أنا سراج. هاي أهم خدماتي:\n"
              "- نكتة: اكتب «نكتة» وبسمعك واحدة.\n"
              "- الأغاني والأناشيد: «أغنية فيروز» أو «نشيد طلع البدر» وبعطيك رابط البحث (بالخاص أو بمجموعة فيها 50 عضو أو أقل).\n"
              "- التصاميم: اكتب «بطاقة» مع كلماتك، أو اطلب «تصميم بوستر» واذكر فكرته.\n"
-             "- الصور: اكتب «صورة من ذوقك» أو صف الصورة اللي بدك إياها، مثل «صورة غروب على البحر».\n"
+             "- الصور: اكتب «صورة من ذوقك» لصورة جاهزة، أو صف الصورة اللي بدك تولّدها، مثل «صورة غروب على البحر».\n"
              "- القرآن: «بدي سورة الكهف» أو «آية الكرسي» صوت بتلاوة العفاسي.\n"
              "- الأخبار: اسألني «شو آخر الأخبار؟».\n"
              "- النقاط وترتيب الأسبوع بيتلخص كل جمعة، وفي سؤال يومي الصبح ومنشور مسائي.\n"
