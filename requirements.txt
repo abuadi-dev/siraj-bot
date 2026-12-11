@@ -1,2 +1,5 @@
 requests
 yt-dlp
+pillow
+arabic-reshaper
+python-bidi

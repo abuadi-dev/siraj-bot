@@ -334,6 +334,7 @@ def human_send(chat, text, mid):
 
 def upload(method, field, chat, path, reply_to=None, **extra):
     data = {"chat_id": chat, **extra}
+    if getattr(TLS, "thread", None): data["message_thread_id"] = TLS.thread
     if reply_to: data["reply_parameters"] = json.dumps({"message_id": reply_to, "allow_sending_without_reply": True})
     with open(path, "rb") as f:
         r = requests.post(f"{API}/{method}", data=data, files={field: f}, timeout=300)
@@ -484,20 +485,187 @@ def do_video(chat, url, mid):
         print("video fail", url, e)
         send(chat, "ما قدرت أنزّل هالفيديو 😕 يمكن الموقع حاجبني أو الفيديو كبير/خاص. جرب رابط ثاني.", mid)
 
-def do_song(chat, query, mid):
+def do_song(chat, query, mid, nasheed=False):
+    from urllib.parse import urlencode
     if not allowed(chat, "dl", 6):
-        return send(chat, "كتير طلبات بوقت قصير 😅 استنى كم دقيقة.", mid)
-    send(chat, f"بدوّر على «{query[:80]}» 🎵", mid)
+        return send(chat, "طلبات كثيرة بوقت قصير. استنى شوي وجرب.", mid)
+    kind = "النشيد" if nasheed else "الأغنية"
+    term = ("نشيد " if nasheed else "") + query
+    # Use the listening page rather than reuploading tracks without permission.
+    search = "https://soundcloud.com/search/sounds?" + urlencode({"q": term})
+    buttons = kb([[{"text": "بحث على ساوند كلاود", "url": search}]])
+    return send(chat, f"رابط البحث عن {kind} «{query}».", mid, markup=buttons)
+
+# ---------- design cards (Pillow, generated locally, free) ----------
+FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+def _font(name, size):
+    from PIL import ImageFont
+    return ImageFont.truetype(os.path.join(FONT_DIR, name), size)
+
+PALETTES = [((16, 48, 82), (52, 116, 156)), ((40, 84, 58), (102, 152, 112)), ((88, 58, 104), (152, 108, 160)),
+            ((116, 68, 38), (182, 122, 72)), ((24, 86, 96), (58, 140, 148)), ((70, 40, 90), (120, 84, 150))]
+GOLD = (233, 211, 158); CREAM = (246, 241, 226)
+
+def _ar(t):
+    from PIL import features
+    if features.check_feature("raqm"):
+        return t
+    import arabic_reshaper
+    from bidi.algorithm import get_display
+    return get_display(arabic_reshaper.ArabicReshaper(configuration={"delete_harakat": False, "shift_harakat_position": True}).reshape(t))
+
+def _wrap_ar(text, font, maxw, dr):
+    lines, cur = [], ""
+    for w in text.split():
+        t = (cur + " " + w).strip()
+        if dr.textlength(_ar(t), font=font) <= maxw: cur = t
+        else:
+            if cur: lines.append(cur)
+            cur = w
+    if cur: lines.append(cur)
+    return lines
+
+def make_card(text, sub="سراج"):
+    from PIL import Image, ImageDraw
+    W = H = 1080
+    c1, c2 = random.choice(PALETTES)
+    img = Image.new("RGB", (W, H), c1)
+    dr = ImageDraw.Draw(img)
+    for y in range(H):
+        f = y / H
+        dr.line([(0, y), (W, y)], fill=tuple(int(c1[i] + (c2[i] - c1[i]) * f) for i in range(3)))
+    m = 64
+    dr.rectangle([m, m, W - m, H - m], outline=GOLD, width=4)
+    dr.rectangle([m + 16, m + 16, W - m - 16, H - m - 16], outline=GOLD, width=1)
+    size = 76
+    fbig = _font("Amiri-Bold.ttf", size)
+    lines = _wrap_ar(text, fbig, W - 2 * m - 140, dr)
+    while (len(lines) * int(size * 1.5) > 650 or any(
+            dr.textlength(_ar(line), font=fbig) > 812 for line in lines)) and size > 30:
+        size -= 8
+        fbig = _font("Amiri-Bold.ttf", size)
+        lines = _wrap_ar(text, fbig, W - 2 * m - 140, dr)
+    if not lines or any(dr.textlength(_ar(line), font=fbig) > 812 for line in lines):
+        raise ValueError("text does not fit")
+    lh = int(size * 1.5)
+    y = (H - lh * len(lines)) // 2 - (24 if sub else 0)
+    for ln in lines:
+        a = _ar(ln)
+        w = dr.textlength(a, font=fbig)
+        dr.text(((W - w) / 2, y), a, font=fbig, fill=CREAM)
+        y += lh
+    if sub:
+        a = _ar(sub)
+        fs = _font("Amiri-Regular.ttf", 42)
+        w = dr.textlength(a, font=fs)
+        dr.text(((W - w) / 2, H - m - 110), a, font=fs, fill=GOLD)
+    fd, path = tempfile.mkstemp(suffix=".jpg")
+    os.close(fd)
     try:
-        with DL_SEM:
-            path, info = ytdl(f"scsearch1:{query[:80]}", audio=True)
-        r = upload("sendAudio", "audio", chat, path, mid, title=(info.get("title") or query)[:60],
-                   performer=(info.get("uploader") or "")[:60])
-        if not r.get("ok"): raise RuntimeError(str(r)[:200])
-        os.remove(path)
+        img.save(path, "JPEG", quality=90)
+    except Exception:
+        os.unlink(path)
+        raise
+    return path
+
+MEDIA_REQ_RE = re.compile(
+    r"^(?:(?:بدي|بدنا|بدي منك|ممكن|بتقدر|أريد|اريد|أعطيني|اعطيني|عطيني|اعمل(?:لي|لنا)?|اعملي|هات(?:لي|لنا)?|جيب(?:لي|لنا)?|ابعث(?:لي|لنا)?|ابعت(?:لي|لنا)?|سوي(?:لي|لنا)?|ورجيني)\s+)*"
+    r"(?P<kind>بطاقة|بطاقه|بطاقات|كرت|كروت|تصميم|تصاميم|صمم(?:لي|لنا)?|"
+    r"صممي(?:لي|لنا)?|[أا]رسم(?:لي|لنا)?|رسم|رسمة|صورة|صوره|صور|لوحة|خلفية|لوجو|شعار|بوستر|بانر|logo|poster)"
+    r"(?=\s|$)(?:\s+(?P<subject>.*))?$", re.I)
+CARD_KIND = {"بطاقة", "بطاقه", "بطاقات", "كرت", "كروت"}
+ART_KIND = {"صورة", "صوره", "صور", "ارسم", "أرسم", "ارسملي", "ارسملنا", "أرسملي", "أرسملنا", "رسم", "رسمة", "لوحة", "خلفية"}
+CARD_PREFIX = re.compile(r"^(?:بعبارة|بعباره|عبارة|عباره|مكتوب عليها|مكتوب فيها|بكلمات)(?:\s+|$)")
+SUBJECT_PREFIX = re.compile(r"^(?:لي|لنا|عن)(?:\s+|$)")
+DEFAULT_CARD = "كل يوم فرصة لبداية جديدة."
+ART_SURPRISE_RE = re.compile(r"(?:من ذوقك|على ذوقك|من اختيارك|على اختيارك|اختارلي|فاجئني)(?:\s+لو سمحت)?")
+ART_IDEAS = (
+    "Watercolor illustration of a calm sea at golden hour, with warm orange light and distant sailboats",
+    "Illustration of a quiet olive grove under a clear starry sky with a crescent moon",
+    "Watercolor landscape of a mountain lake surrounded by wildflowers at sunrise",
+)
+
+def tg_image_request(q):
+    """Match an explicit request without changing or guessing its text."""
+    m = MEDIA_REQ_RE.fullmatch(q.strip())
+    if not m:
+        return None
+    kind = m["kind"].lower()
+    subject = SUBJECT_PREFIX.sub("", m["subject"] or "", count=1).strip()
+    design = kind not in ART_KIND
+    card = kind in CARD_KIND or (design and (not subject or CARD_PREFIX.match(subject)))
+    if card:
+        subject = CARD_PREFIX.sub("", subject, count=1).strip(' «»"')
+        return ("card", subject or DEFAULT_CARD, False)
+    if not design and (not subject or ART_SURPRISE_RE.fullmatch(_qn(subject))):
+        subject = random.choice(ART_IDEAS)
+    return ("img", subject, design)
+
+def do_card(chat, text, mid):
+    if len(text) > 220 or URL_RE.search(text):
+        return send(chat, "اكتب عبارة قصيرة للبطاقة، من غير رابط.", mid)
+    if not allowed(chat, "design", 4):
+        return send(chat, "تصاميم كثيرة بوقت قصير. استنى شوي وجرب.", mid)
+    path = None
+    try:
+        path = make_card(text)
+        if not upload("sendPhoto", "photo", chat, path, mid, caption=text).get("ok"):
+            raise RuntimeError("Telegram rejected card")
     except Exception as e:
-        print("song fail", e)
-        send(chat, "ما لقيت/ما قدرت أنزّل هالأغنية 😕 جرب اسم تاني أو ابعت رابط ساوند كلاود.", mid)
+        print("design fail", type(e).__name__)
+        send(chat, "ما قدرت أجهز البطاقة. جرّب بعبارة أقصر.", mid)
+    finally:
+        if path:
+            os.unlink(path)
+
+ART_SEM = threading.BoundedSemaphore(1)
+
+def do_image(chat, subject, mid, design=False):
+    from urllib.parse import quote
+    from PIL import Image
+    if not subject or len(subject) > 200 or URL_RE.search(subject):
+        return send(chat, "اكتب وصف قصير للصورة من غير روابط. مثال: صورة غروب على البحر.", mid)
+    if not allowed(chat, "img", 2) or not ART_SEM.acquire(blocking=False):
+        return send(chat, "في طلب صور شغّال هسا. جرّب بعد شوي.", mid)
+    try:
+        prompt = ("clean graphic design, " if design else "") + subject
+        url = "https://image.pollinations.ai/prompt/" + quote(prompt, safe="")
+        params = {"width": 768, "height": 768, "nologo": "true", "safe": "true", "seed": random.randrange(1, 1000000)}
+        with tempfile.TemporaryDirectory() as folder:
+            raw = os.path.join(folder, "source")
+            with requests.get(url, params=params, timeout=(6, 30), stream=True, allow_redirects=False) as response:
+                if response.status_code != 200 or response.headers.get("Content-Type", "").split(";")[0] not in ("image/jpeg", "image/png", "image/webp"):
+                    raise RuntimeError("image provider unavailable")
+                size = 0
+                with open(raw, "wb") as out:
+                    deadline = time.monotonic() + 25
+                    for chunk in response.iter_content(65536):
+                        size += len(chunk)
+                        if size > 7_000_000 or time.monotonic() > deadline:
+                            raise RuntimeError("image response limit")
+                        out.write(chunk)
+            path = os.path.join(folder, "siraj.jpg")
+            with Image.open(raw, formats=("JPEG", "PNG", "WEBP")) as img:
+                if img.width * img.height > 5_000_000:
+                    raise RuntimeError("image size limit")
+                img.convert("RGB").save(path, "JPEG", quality=88)
+            if not upload("sendPhoto", "photo", chat, path, mid, caption="صورة مولّدة بالذكاء الاصطناعي").get("ok"):
+                raise RuntimeError("Telegram rejected image")
+    except Exception as e:
+        print("image fail", type(e).__name__)
+        send(chat, "توليد الصور مش متاح هسا. بطاقة بعبارتك بتقدر تطلبها: بطاقة صباح الخير.", mid)
+    finally:
+        ART_SEM.release()
+
+# ---------- jokes ----------
+JOKE_RE = re.compile(r"(?:(?:احكيلي|قوللي|قللي|هات|هاتلي|بدي|بدنا|ممكن|اعطيني|احكي لنا)\s+)*(?:نكته|نكت|نكات|ضحكني|ضحكيني|ضحكنا|فرفشه|فرفشني|هزار)(?:\s+(?:حلوه|قصيره|جديده|خفيفه|مضحكه|لو سمحت))?")
+def joke_command(m, q):
+    if not JOKE_RE.fullmatch(_qn(q)) or not QB or not getattr(QB, "JOKES", None): return False
+    chat = m["chat"]["id"]; mid = m["message_id"]
+    if not allowed(chat, "joke", 5):
+        send(chat, "نكات كثيرة بوقت قصير 😅 خذوا نفساً.", mid); return True
+    send(chat, random.choice(QB.JOKES), mid)
+    return True
 
 # ---------- games ----------
 TRIVIA = [("شو عاصمة فلسطين التاريخية اللي فيها المسجد الأقصى؟", ["القدس", "الخليل", "نابلس", "غزة"], 0),
@@ -860,18 +1028,20 @@ _RQ = r"(?:احك[يى](?:ل[يى]|لنا)?|قول(?:ل[يى]|لنا|[يى])?|ق
 _NN = r"(?:نكتة|نكته|نكت|اغنية|اغنيه|اغاني|قصة|قصه|حكاية|حكايه|فزورة|فزوره|لغز|الغاز|لعبة|لعبه)"
 GAMEREQ_RE = re.compile(r"(?<![\u0621-\u064A])" + _RQ + r"\s+(?:\S+\s+){0,1}?" + _NN + r"(?![\u0621-\u064A])|(?<![\u0621-\u064A])(?:غنيلي|غنيلنا|غني\s+لي|غني\s+لنا|نلعب|العب\s+معي|العب\s+معنا|تلعب\s+معي|تلعب\s+معنا|بدي\s+العب|بدنا\s+نلعب)(?![\u0621-\u064A])")
 
-SONG_RE = re.compile(r"(?:(?:بد[يى]|بدنا|اريد|أريد|ممكن|شغل(?:ل[يى]|لنا)?|نزل(?:ل[يى]|لنا)?|هات(?:ل[يى])?|جيب(?:ل[يى])?|سمعن[يى]|سمعنا|اسمعن[يى])\s+)?(?:أغنية|اغنية|أغنيه|اغنيه|اغنيّة|song)\s+(.{2,80})|^(?:شغل(?:ل[يى]|لنا)?|نزل(?:ل[يى]|لنا)?)\s+(.{2,80})$", re.I)
-def song_query(q):
-    t = re.sub(r"\s+", " ", (q or "")).strip(" .!؟?،")
-    for w in NAME_WORDS + ["@" + (BOT_USERNAME or "")]:
-        if w: t = re.sub(re.escape(w), " ", t, flags=re.I)
-    t = re.sub(r"\s+", " ", t).strip(" .!؟?،")
-    mm = SONG_RE.search(t)
-    if not mm: return None
-    name = (mm.group(1) or mm.group(2) or "").strip(" .!؟?،")
-    name = re.sub(r"^(?:اسمها|اسمه|بعنوان|عنوانها|اللي اسمها|لـ?|ل)\s+", "", name).strip()
-    if len(name) < 2 or URL_RE.search(name): return None
-    return name
+AUDIO_REQ_RE = re.compile(
+    r"^(?:(?:بدي|بدنا|أريد|اريد|ممكن|شغل(?:لي|لنا)?|نزل(?:لي|لنا)?|هات(?:لي|لنا)?|جيب(?:لي|لنا)?|سمعني|سمعنا|اسمعني|ابعثلي|ابعتلي)\s+)*"
+    r"(?P<kind>[أا]غني[ةه]|[أا]غاني|song|[أا]نشود[ةه]|نشيد|[أا]ناشيد|nasheed)"
+    r"(?:\s+(?P<title>.+))?$", re.I)
+AUDIO_TITLE_PREFIX = re.compile(r"^(?:اسمها|اسمه|بعنوان|عنوانها|اللي اسمها)\s+")
+
+
+def audio_request(q):
+    match = AUDIO_REQ_RE.fullmatch(q.strip())
+    if match is None:
+        return None
+    title = AUDIO_TITLE_PREFIX.sub("", match["title"] or "").strip()
+    return title, _qn(match["kind"]) in ("انشوده", "نشيد", "اناشيد", "nasheed")
+
 
 def on_message(m):
     chat = m["chat"]["id"]; mid = m["message_id"]
@@ -941,15 +1111,24 @@ def on_message(m):
         return
     if DEV_RE.search(_norm(q)) or DEV_RE.search(q): return human_send(chat, DEV_REPLY, mid)
     if HELP_RE.search(_qn(q)): return send(chat, HELP_TEXT, mid)
+    _ir = tg_image_request(q)
+    if _ir:
+        if _ir[0] == "card": return do_card(chat, _ir[1], mid)
+        return do_image(chat, _ir[1], mid, _ir[2])
     if quran_request(m, q): return
+    audio = audio_request(q)
+    if audio is not None:
+        title, nasheed = audio
+        if not title or len(title) > 100 or URL_RE.search(title):
+            return send(chat, "اكتب اسم الأغنية أو النشيد من غير رابط.", mid)
+        if not private and not 0 < member_count(chat) <= 50:
+            return send(chat, "طلبات الأغاني والأناشيد بالخاص أو بمجموعة فيها 50 عضو أو أقل.", mid)
+        return do_song(chat, title, mid, nasheed)
+    if joke_command(m, q): return
     if not private and contest_command(m, q, adm): return
     if not private and riddle_command(m, q): return
     if not private and oneq_command(m, q): return
-    _sq = song_query(q)
-    if _sq:
-        if private or member_count(chat) <= 50: return do_song(chat, _sq, mid)  # songs: private chats and groups up to 50 members
-        return human_send(chat, "هاي الخدمة مش متوفرة.", mid)
-    if not private and (GAMEREQ_RE.search(_norm(q)) or GAMEREQ_RE.search(q)): return human_send(chat, "عندي مسابقات وأسئلة وفوازير. اكتب: مسابقة 10 (للمشرف)، أو سؤال، أو فزورة.", mid)
+    if not private and (GAMEREQ_RE.search(_norm(q)) or GAMEREQ_RE.search(q)): return human_send(chat, "عندي مسابقات وأسئلة وفوازير ونكت. اكتب: مسابقة 10 (للمشرف)، أو سؤال، أو فزورة، أو نكتة.", mid)
     if urls:
         if member_count(chat) > 20: return  # video downloads only in groups of 20 members or fewer
         return do_video(chat, urls[0], mid)
@@ -1530,7 +1709,11 @@ HELP_TEXT = ("أنا سراج. هاي أهم خدماتي:\n"
              "- المسابقات: «مسابقة 10» للمشرفين، ومع فئة مثل «مسابقة دينية 8». أسرع إجابة صحيحة بكل سؤال نقطتين.\n"
              "- سؤال سريع: اكتب «سؤال» للجميع، وأول إجابة صحيحة تُعلن فوراً.\n"
              "- فزورة: اكتب «فزورة» وأول جواب صحيح بيكسب نقطة.\n"
-             "- القرآن: «سورة الكهف» أو «آية الكرسي» صوت بتلاوة العفاسي.\n"
+             "- نكتة: اكتب «نكتة» وبسمعك واحدة.\n"
+             "- الأغاني والأناشيد: «أغنية فيروز» أو «نشيد طلع البدر» وبعطيك رابط البحث (بالخاص أو بمجموعة فيها 50 عضو أو أقل).\n"
+             "- التصاميم: اكتب «بطاقة» مع كلماتك، أو اطلب «تصميم بوستر» واذكر فكرته.\n"
+             "- الصور: اكتب «صورة من ذوقك» أو صف الصورة اللي بدك إياها، مثل «صورة غروب على البحر».\n"
+             "- القرآن: «بدي سورة الكهف» أو «آية الكرسي» صوت بتلاوة العفاسي.\n"
              "- الأخبار: اسألني «شو آخر الأخبار؟».\n"
              "- النقاط وترتيب الأسبوع بيتلخص كل جمعة، وفي سؤال يومي الصبح ومنشور مسائي.\n"
              "- المشرف يتحكم بالمنشورات التلقائية بـ «وقف المنشورات» و«شغل المنشورات»، وبالنكز بـ «وقف النكز» و«شغل النكز».")
@@ -1694,6 +1877,15 @@ def app_tts(text):
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_GET(self):
+        if self.path == "/healthz":
+            commit = os.getenv("RENDER_GIT_COMMIT", "")
+            body = json.dumps({"ok": True, "commit": commit if re.fullmatch(r"[0-9a-f]{40}", commit) else None}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         pre = f"/app/{SECRET}/img/"
         if self.path.startswith(pre):
             res = app_image_bytes(re.sub(r"[^A-Za-z0-9_-]", "", self.path[len(pre):])[:40])
