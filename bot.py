@@ -6,6 +6,7 @@ from collections import OrderedDict
 import requests, sys
 from audio_catalog import CATALOG
 from outbound import SendGate
+from duel import Duels
 try:
     from zoneinfo import ZoneInfo
     GAZA_TZ = ZoneInfo("Asia/Gaza")
@@ -777,7 +778,8 @@ def kb(rows):
     return {"inline_keyboard": [[dict(b, text=noemo(b["text"])) for b in r] for r in rows]}
 
 def on_callback(cq):
-    tg("answerCallbackQuery", callback_query_id=cq["id"])  # games removed
+    if duel_callback(cq): return
+    tg("answerCallbackQuery", callback_query_id=cq["id"])
 
 def check_game(chat, text, mid): return False
 
@@ -1258,6 +1260,7 @@ def on_message(m):
             if not activity_allowed(chat, uid, m): return activity_denied(chat, mid)
             if contest_command(m, q, True): return
             if riddle_command(m, q): return
+            if duel_command(m, q, started_by_admin=True): return
             if oneq_command(m, q): return
     if not private and (GAMEREQ_RE.search(_norm(q)) or GAMEREQ_RE.search(q)): return human_send(chat, "المشرف بيفتح المسابقات والأسئلة والفوازير، والكل بقدر يشارك. وإذا بدك نكتة اطلبها مني.", mid)
     if urls:
@@ -1698,9 +1701,86 @@ def contest_command(m, q, adm):
         send(chat, "المسابقات الكاملة يبدؤها مشرفو المجموعة فقط. جرّب: سؤال، أو فزورة.", mid); return True
     if chat in CONTESTS and STOP_RE.search(qn):
         CONTESTS[chat]["stop"] = True; send(chat, "تم إيقاف المسابقة.", mid); return True
+    if DUELS.active(chat):
+        send(chat, "استنوا لحد ما يخلص تحدّي اللاعبين.", mid)
+        return True
     nm = re.search(r"(\d{1,2})", qn)
     n = max(3, min(20, int(nm.group(1)))) if nm else 7
     contest_start(chat, mid, n, contest_cat(qn)); return True
+
+DUELS = Duels()
+
+def duel_command(m, q, started_by_admin=False):
+    if _qn(q).rstrip("؟? .!") not in ("تحدي واحد ضد واحد", "تحدي لاعب") and not (_qn(q).rstrip("؟? .!") == "تحدي" and m.get("reply_to_message")):
+        return False
+    chat, mid = m["chat"]["id"], m["message_id"]
+    source = m.get("from") or {}
+    if not started_by_admin:
+        activity_denied(chat, mid)
+        return True
+    replied = m.get("reply_to_message") or {}
+    target = replied.get("from") or {}
+    uid, other = source.get("id"), target.get("id")
+    if not uid or not other or uid == other or source.get("is_bot") or target.get("is_bot") or m.get("sender_chat") or replied.get("sender_chat"):
+        send(chat, "ردّ على رسالة صاحبك من حسابك واكتب «سراج تحدي».", mid)
+        return True
+    if not allowed(chat, "duel", 4): return True
+    if chat in CONTESTS:
+        send(chat, "في مسابقة شغّالة هسا. جرّب بعد ما تخلص.", mid)
+        return True
+    questions = random.sample(QBANK, 5)
+    names = (clean_full_name(source), clean_full_name(target))
+    m_ = DUELS.invite(chat, (uid, other), names, questions)
+    if not m_:
+        send(chat, "في تحدّي شغّال أو دعوة معلّقة هسا. جرّب بعد شوي.", mid)
+        return True
+    markup = kb([[{"text": "أقبل التحدي", "callback_data": "qd:a:" + m_.token}]])
+    if not send(chat, f"{names[0]} تحدّى {names[1]} بخمس أسئلة. القبول للمتحدّى بس، خلال 3 دقايق.", mid, markup).get("ok"):
+        DUELS.clear(chat, m_)
+    return True
+
+
+def duel_callback(cq):
+    data = cq.get("data") or ""
+    if not data.startswith("qd:"): return False
+    msg = cq.get("message") or {}
+    chat, uid = (msg.get("chat") or {}).get("id"), (cq.get("from") or {}).get("id")
+    if not chat or not uid: return True
+    parts = data.split(":")
+    match = None
+    reply = "الخيار مش متاح."
+    if len(parts) == 3 and parts[1] == "a":
+        if chat in CONTESTS:
+            reply = "في مسابقة شغالة. جرّب القبول بعد ما تخلص."
+        else:
+            match, reply = DUELS.accept(chat, uid, parts[2])
+    elif len(parts) == 5 and parts[1] == "v":
+        try: reply = DUELS.answer(chat, uid, parts[2], int(parts[3]), int(parts[4]))
+        except ValueError: pass
+    tg("answerCallbackQuery", callback_query_id=cq["id"], text=reply)
+    if match:
+        threading.Thread(target=duel_run, args=(chat, match, msg.get("message_thread_id")), daemon=False).start()
+    return True
+
+
+def duel_run(chat, match, thread_id=None):
+    TLS.thread = thread_id
+    try:
+        for i, (question, options, correct) in enumerate(match.questions):
+            if not DUELS.open_round(chat, match, i): return
+            order = list(range(4)); random.shuffle(order)
+            markup = kb([[{"text": options[j], "callback_data": f"qd:v:{match.token}:{i}:{j}"}] for j in order])
+            if not send(chat, f"تحدّي واحد ضد واحد | {i+1}/5\n{question}", markup=markup).get("ok"): return
+            match.wake.wait(15)
+            DUELS.close_round(chat, match, correct)
+            time.sleep(1.1)
+        first, second = match.players
+        a, b = match.scores[first], match.scores[second]
+        result = "تعادل!" if a == b else "الفائز: " + match.names[0 if a > b else 1]
+        send(chat, f"نتيجة التحدّي: {result}\n{match.names[0]}: {a}/5\n{match.names[1]}: {b}/5")
+    finally:
+        DUELS.clear(chat, match)
+        TLS.thread = None
 
 ONEQ_RE = re.compile(r"(?<![\u0621-\u064A])(?:س[وؤ]ال|تحدي)(?![\u0621-\u064A])")
 def oneq_command(m, q):
@@ -2162,6 +2242,7 @@ HELP_TEXT = ("أنا سراج. هاي أهم خدماتي:\n"
              "- الصور: اكتب «صورة من ذوقك» لصورة جاهزة، أو صف الصورة اللي بدك تولّدها، مثل «صورة غروب على البحر».\n"
              "- القرآن: «بدي سورة الكهف» أو «آية الكرسي» صوت بتلاوة العفاسي.\n"
              "- الأخبار: اسألني «شو آخر الأخبار؟».\n"
+             "- المشرف بيفتح تحدّي لما يردّ على رسالة لاعب ويكتب «سراج تحدي». القبول للمتحدّى.\n"
              "- اكتب «سراج رتبتي» عشان تعرف نقاطك ولقبك.\n"
              "- اكتب «سراج ترتيب الأسبوع» لأوّل ثلاثة بدوري المسابقات. كل إثنين بنبلّش من الصفر، وبنكرّم بطل الأسبوع الماضي.\n"
              "- المشرف يتحكم بالمنشورات التلقائية بـ «وقف المنشورات» و«شغل المنشورات»، وبالنكز بـ «وقف النكز» و«شغل النكز».")
