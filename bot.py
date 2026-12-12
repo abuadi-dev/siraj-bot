@@ -1217,6 +1217,7 @@ def on_message(m):
     if joke_command(m, q): return
     if not private and avatar_optin_command(m, q): return
     if not private and weekly_league_command(m, q): return
+    if not private and player_rank_command(m, q): return
     if not private and contest_command(m, q, adm): return
     if not private and riddle_command(m, q): return
     if not private and oneq_command(m, q): return
@@ -1773,6 +1774,38 @@ def weekly_league_command(m, q):
         send_html(chat, "دوري سراج هالأسبوع:\n" + "\n".join(_weekly_lines(leaders)), mid)
     return True
 
+PLAYER_TITLES = ((0, "متسابق"), (25, "نجم المجموعة"), (75, "خبير الفوازير"),
+                 (175, "محترف سراج"), (350, "أسطورة سراج"))
+
+def player_title(points):
+    for i in range(len(PLAYER_TITLES)-1, -1, -1):
+        goal, title = PLAYER_TITLES[i]
+        if points >= goal:
+            return title, PLAYER_TITLES[i+1] if i+1 < len(PLAYER_TITLES) else None
+    return PLAYER_TITLES[0][1], PLAYER_TITLES[1]
+
+def player_rank_command(m, q):
+    if _qn(q).rstrip("؟? .!") not in ("رتبتي", "لقبي", "نقاطي", "رتبتي بسراج"): return False
+    chat, mid = m["chat"]["id"], m["message_id"]
+    uid = (m.get("from") or {}).get("id")
+    if not uid or m.get("sender_chat"):
+        send(chat, "اكتب الأمر من حسابك عشان أجيب رتبتك إنت.", mid)
+        return True
+    if not allowed(chat, "player_title", 8): return True
+    if not UP_URL or not UP_TOK:
+        send(chat, "ترتيب اللاعبين مش متاح هسا. جرّب بعد شوي.", mid)
+        return True
+    points = max(0, get_points(chat, uid))
+    title, following = player_title(points)
+    lines = [f"لقبك بهالمجموعة: {title}", f"رصيدك: {points} نقطة"]
+    if following:
+        goal, next_title = following
+        lines.append(f"ضايِلك {goal-points} نقطة عشان توصل للقب «{next_title}».")
+    else:
+        lines.append("وصلت لأعلى لقب بسراج.")
+    send(chat, "\n".join(lines), mid)
+    return True
+
 def _champion_card(chat, name, title, subtitle, caption):
     # Draw the trophy locally. Never fetch or reuse anybody's profile photo here.
     path = None
@@ -2084,6 +2117,7 @@ HELP_TEXT = ("أنا سراج. هاي أهم خدماتي:\n"
              "- الصور: اكتب «صورة من ذوقك» لصورة جاهزة، أو صف الصورة اللي بدك تولّدها، مثل «صورة غروب على البحر».\n"
              "- القرآن: «بدي سورة الكهف» أو «آية الكرسي» صوت بتلاوة العفاسي.\n"
              "- الأخبار: اسألني «شو آخر الأخبار؟».\n"
+             "- اكتب «سراج رتبتي» عشان تعرف نقاطك ولقبك.\n"
              "- اكتب «سراج ترتيب الأسبوع» لأوّل ثلاثة بدوري المسابقات. كل إثنين بنبلّش من الصفر، وبنكرّم بطل الأسبوع الماضي.\n"
              "- المشرف يتحكم بالمنشورات التلقائية بـ «وقف المنشورات» و«شغل المنشورات»، وبالنكز بـ «وقف النكز» و«شغل النكز».")
 

@@ -29,3 +29,15 @@ class Weekly(unittest.TestCase):
             self.assertIn('أبطال الأسبوع',send.call_args.kwargs['caption'])
             photo.assert_not_called()
             done.assert_called_once_with('-1000','champion')
+
+    def test_title_milestones_and_group_scope(self):
+        self.assertEqual(bot.player_title(24), ('متسابق', (25,'نجم المجموعة')))
+        self.assertEqual(bot.player_title(25), ('نجم المجموعة',(75,'خبير الفوازير')))
+        self.assertIsNone(bot.player_title(600)[1])
+        m = {'chat':{'id':-2},'message_id':8,'from':{'id':111}}
+        with patch.multiple(bot, UP_URL='https://example.invalid', UP_TOK='offline'), \
+                patch.object(bot, 'allowed', return_value=True), patch.object(bot,'get_points',return_value=26) as points, \
+                patch.object(bot,'send') as send:
+            self.assertTrue(bot.player_rank_command(m,'رتبتي'))
+            points.assert_called_once_with(-2,111)
+            self.assertIn('49',send.call_args.args[1])
