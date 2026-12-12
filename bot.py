@@ -2,6 +2,7 @@ import os, re, json, time, random, tempfile, threading, glob, signal, base64
 import datetime, html as _html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import requests, sys
+from audio_catalog import CATALOG
 try:
     from zoneinfo import ZoneInfo
     GAZA_TZ = ZoneInfo("Asia/Gaza")
@@ -485,16 +486,43 @@ def do_video(chat, url, mid):
         print("video fail", url, e)
         send(chat, "ما قدرت أنزّل هالفيديو 😕 يمكن الموقع حاجبني أو الفيديو كبير/خاص. جرب رابط ثاني.", mid)
 
+def audio_key(title):
+    return re.sub(r"\s+", " ", _qn(title.casefold().strip(' \"“”«»،؟?!')))
+
+
+def audio_examples(nasheed):
+    command = "نشيد" if nasheed else "أغنية"
+    return " أو ".join(f"«{command} {item.title}»" for item in CATALOG if item.nasheed == nasheed)
+
+
 def do_song(chat, query, mid, nasheed=False):
-    from urllib.parse import urlencode
+    key = audio_key(query)
+    if not key or key in ("متاحه", "متاح", "المتاحه", "المتاح", "القائمه", "قائمه"):
+        return send(chat, "الملفات الصوتية المتاحة: " + audio_examples(nasheed), mid)
+    item = next((item for item in CATALOG if item.nasheed == nasheed
+                 and any(audio_key(alias) == key for alias in item.aliases)), None)
+    if not item:
+        return send(chat, f"ما عندي ملف مسموح أرسله لهالطلب. جرّب {audio_examples(nasheed)}.", mid)
     if not allowed(chat, "dl", 6):
         return send(chat, "طلبات كثيرة بوقت قصير. استنى شوي وجرب.", mid)
-    kind = "النشيد" if nasheed else "الأغنية"
-    term = ("نشيد " if nasheed else "") + query
-    # Use the listening page rather than reuploading tracks without permission.
-    search = "https://soundcloud.com/search/sounds?" + urlencode({"q": term})
-    buttons = kb([[{"text": "بحث على ساوند كلاود", "url": search}]])
-    return send(chat, f"رابط البحث عن {kind} «{query}».", mid, markup=buttons)
+    path = os.path.join(FONT_DIR, "audio", item.filename)
+    try:
+        if not 0 < os.path.getsize(path) <= 48_000_000:
+            raise ValueError("catalog file size")
+        if not DL_SEM.acquire(blocking=False):
+            return send(chat, "في ملفات عم تنبعت هسا. جرّب بعد شوي.", mid)
+        try:
+            result = upload("sendAudio", "audio", chat, path, mid, title=item.title,
+                            performer=item.performer, duration=item.duration,
+                            caption=item.credit_html, parse_mode="HTML")
+        finally:
+            DL_SEM.release()
+        if result.get("ok"):
+            return result
+        print("catalog audio rejected", item.filename, result.get("error_code"))
+    except Exception as e:
+        print("catalog audio failed", item.filename, type(e).__name__)
+    return send(chat, "ما قدرت أبعث الملف الصوتي هسا. جرّب بعد شوي.", mid)
 
 # ---------- design cards (Pillow, generated locally, free) ----------
 FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
@@ -1069,7 +1097,7 @@ GAMEREQ_RE = re.compile(r"(?<![\u0621-\u064A])" + _RQ + r"\s+(?:\S+\s+){0,1}?" +
 
 AUDIO_REQ_RE = re.compile(
     r"^(?:(?:بدي|بدنا|أريد|اريد|ممكن|شغل(?:لي|لنا)?|نزل(?:لي|لنا)?|هات(?:لي|لنا)?|جيب(?:لي|لنا)?|سمعني|سمعنا|اسمعني|ابعثلي|ابعتلي)\s+)*"
-    r"(?P<kind>[أا]غني[ةه]|[أا]غاني|song|[أا]نشود[ةه]|نشيد|[أا]ناشيد|nasheed)"
+    r"(?P<kind>[أا]غني[ةه]|(?:ال)?[أا]غاني|song|[أا]نشود[ةه]|نشيد|(?:ال)?[أا]ناشيد|nasheed)"
     r"(?:\s+(?P<title>.+))?$", re.I)
 AUDIO_TITLE_PREFIX = re.compile(r"^(?:اسمها|اسمه|بعنوان|عنوانها|اللي اسمها)\s+")
 
@@ -1079,7 +1107,7 @@ def audio_request(q):
     if match is None:
         return None
     title = AUDIO_TITLE_PREFIX.sub("", match["title"] or "").strip()
-    return title, _qn(match["kind"]) in ("انشوده", "نشيد", "اناشيد", "nasheed")
+    return title, _qn(match["kind"]) in ("انشوده", "نشيد", "اناشيد", "الاناشيد", "nasheed")
 
 
 def on_message(m):
@@ -1159,7 +1187,7 @@ def on_message(m):
     audio = audio_request(q)
     if audio is not None:
         title, nasheed = audio
-        if not title or len(title) > 100 or URL_RE.search(title):
+        if len(title) > 100 or URL_RE.search(title):
             return send(chat, "اكتب اسم الأغنية أو النشيد من غير رابط.", mid)
         if not private and not 0 < member_count(chat) <= 50:
             return send(chat, "طلبات الأغاني والأناشيد بالخاص أو بمجموعة فيها 50 عضو أو أقل.", mid)
@@ -1750,7 +1778,7 @@ HELP_TEXT = ("أنا سراج. هاي أهم خدماتي:\n"
              "- سؤال سريع: اكتب «سؤال» للجميع، وأول إجابة صحيحة تُعلن فوراً.\n"
              "- فزورة: اكتب «فزورة» وأول جواب صحيح بيكسب نقطة.\n"
              "- نكتة: اكتب «نكتة» وبسمعك واحدة.\n"
-             "- الأغاني والأناشيد: «أغنية فيروز» أو «نشيد طلع البدر» وبعطيك رابط البحث (بالخاص أو بمجموعة فيها 50 عضو أو أقل).\n"
+             "- الأغاني والأناشيد: اكتب «الأغاني المتاحة» أو «الأناشيد المتاحة». الملفات المتاحة بتوصلك صوت داخل تلغرام (بالخاص أو بمجموعة فيها 50 عضو أو أقل).\n"
              "- التصاميم: اكتب «بطاقة» مع كلماتك، أو اطلب «تصميم بوستر» واذكر فكرته.\n"
              "- الصور: اكتب «صورة من ذوقك» لصورة جاهزة، أو صف الصورة اللي بدك تولّدها، مثل «صورة غروب على البحر».\n"
              "- القرآن: «بدي سورة الكهف» أو «آية الكرسي» صوت بتلاوة العفاسي.\n"

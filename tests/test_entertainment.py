@@ -126,14 +126,58 @@ class Entertainment(unittest.TestCase):
             bot.on_message(msg("سراج مسابقة دينية 8"))
             start.assert_called_once_with(-91, 12, 8, "دين")
 
-    def test_media_search_and_group_limit(self):
-        with patch.object(bot, "member_count", return_value=50):
-            bot.on_message(msg("سراج شغل نشيد طلع البدر علينا"))
-            btn = bot.tg.call_args.kwargs["reply_markup"]["inline_keyboard"][0][0]
-            self.assertTrue(btn["url"].startswith("https://soundcloud.com/search/sounds?q="))
-        with patch.object(bot, "member_count", return_value=51):
-            bot.on_message(msg("سراج أغنية فيروز"))
-            self.assertIn("50 عضو", bot.tg.call_args.kwargs["text"])
+    def test_native_nasheed_private_and_song_in_group(self):
+        def post(url, data, files, timeout):
+            self.assertTrue(url.endswith("/sendAudio"))
+            self.assertEqual(data["chat_id"], -91)
+            self.assertEqual(json.loads(data["reply_parameters"])["message_id"], 12)
+            self.assertEqual(set(files), {"audio"})
+            audio = files["audio"]
+            self.assertEqual(Path(audio.name).suffix, ".mp3")
+            self.assertTrue(audio.read(3).startswith((b"ID3", b"\xff")))
+            self.assertGreater(Path(audio.name).stat().st_size, 100_000)
+            self.assertEqual(data["parse_mode"], "HTML")
+            class Response:
+                def json(self): return {"ok": True, "result": {"audio": {"file_id": "offline"}}}
+            return Response()
+        with patch.object(bot.requests, "post", side_effect=post) as deliver, patch.object(bot.requests, "get") as fetch:
+            bot.on_message(msg('بدي نشيد «حَمْد»', 'private'))
+            self.assertEqual(deliver.call_args.kwargs["data"]["title"], "حمد")
+            self.assertIn("CC BY 2.5", deliver.call_args.kwargs["data"]["caption"])
+            with patch.object(bot, "member_count", return_value=50):
+                bot.on_message(msg("سراج أغنية تحيّرت والرحمن"))
+            self.assertEqual(deliver.call_args.kwargs["data"]["title"], "تحيرت والرحمن")
+            self.assertEqual(deliver.call_count, 2)
+            fetch.assert_not_called()
+
+    def test_known_recording_refused_in_large_or_unverified_group(self):
+        with patch.object(bot, "upload") as deliver:
+            for size in (0, 51):
+                with patch.object(bot, "member_count", return_value=size):
+                    bot.on_message(msg("سراج نشيد حمد"))
+                    self.assertIn("50 عضو", bot.tg.call_args.kwargs["text"])
+            deliver.assert_not_called()
+
+    def test_unknown_track_and_user_supplied_url_never_fetch_upload_or_link_out(self):
+        with patch.object(bot.requests, "get") as fetch, patch.object(bot, "upload") as deliver, patch.object(bot, "do_video") as video:
+            for text in ("أغنية فيروز", "نشيد طلع البدر علينا", "أغنية https://www.tiktok.com/example"):
+                bot.on_message(msg(text, "private"))
+                kw = bot.tg.call_args.kwargs
+                self.assertNotIn("reply_markup", kw)
+                self.assertNotIn("http", kw["text"])
+            fetch.assert_not_called()
+            deliver.assert_not_called()
+            video.assert_not_called()
+
+    def test_audio_lists_and_delivery_failure(self):
+        bot.on_message(msg("الأناشيد المتاحة", "private"))
+        self.assertIn("نشيد حمد", bot.tg.call_args.kwargs["text"])
+        bot.on_message(msg("الأغاني المتاحة", "private"))
+        self.assertIn("أغنية تحيرت والرحمن", bot.tg.call_args.kwargs["text"])
+        with patch.object(bot, "upload", return_value={"ok": False, "error_code": 403}):
+            bot.on_message(msg("نشيد حمد", "private"))
+            self.assertIn("ما قدرت أبعث الملف الصوتي", bot.tg.call_args.kwargs["text"])
+            self.assertNotIn("reply_markup", bot.tg.call_args.kwargs)
 
     def test_provider_failure(self):
         with patch.object(bot.requests, "get", side_effect=TimeoutError), patch.object(bot, "upload") as up:
