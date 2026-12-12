@@ -1735,7 +1735,7 @@ def week_key(dt=None):
     return "%d-%02d" % (iso[0], iso[1])
 
 LEAGUE_EXPIRY = set()
-LEAGUE_CLOSED = set()
+
 
 def _league_expire(chat, week, key):
     pair = (chat, week)
@@ -1803,12 +1803,6 @@ def _champion_card(chat, name, title, subtitle, caption):
 
 def weekly_champion_post(chat, now):
     week = week_key(now - datetime.timedelta(days=7))
-    pair = (chat, week)
-    if pair in LEAGUE_CLOSED: return
-    done = f"siraj:league:posted:{chat}:{week}"
-    if uget(done):
-        LEAGUE_CLOSED.add(pair)
-        return
     leaders = weekly_leaders(chat, week)
     if leaders is None: return
     if leaders:
@@ -1818,9 +1812,7 @@ def weekly_champion_post(chat, now):
         name = "صدارة مشتركة" if tied else name
         caption = title + " في دوري سراج:\n" + "\n".join(_weekly_lines(leaders)) + "\nالأسبوع الجديد بلّش من الصفر."
         if not _champion_card(chat, name, title, f"{score} نقطة", caption).get("ok"): return
-        uset(done, "1", ex=14 * 86400)
-    if len(LEAGUE_CLOSED) >= 512: LEAGUE_CLOSED.clear()
-    LEAGUE_CLOSED.add(pair)
+    sched_mark_done(chat, "champion")
 
 SET_CACHE = {}
 def get_setting(chat, key, default="1"):
