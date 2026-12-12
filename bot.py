@@ -258,6 +258,7 @@ def flush_counts():
             ub = dict(PENDU); PENDU.clear()
             profiles = dict(PEND_PROFILES); PEND_PROFILES.clear()
             status = dict(PEND_STATUS); PEND_STATUS.clear()
+            quiz_metrics = dict(QUIZ_STATS_PENDING); QUIZ_STATS_PENDING.clear()
         for (c, day), n in batch.items():
             ucmd("HINCRBY", "siraj:cnt", c, n)
             _add_daily_count(c, day, n)
@@ -269,6 +270,49 @@ def flush_counts():
                 ucmd("HSET", f"siraj:pu:{c}", *(item for uid, obj in entries for item in (uid, json.dumps(obj, ensure_ascii=False))))
         for c, fields in status.items():
             ucmd("HSET", f"siraj:gs:{c}", *(item for pair in fields.items() for item in pair))
+        for c, fields in quiz_metrics.items():
+            key = f"siraj:qmetrics:{c}"
+            prior = ucmd("HGETALL", key)
+            if prior is None: continue
+            current = {k:int(v) for k,v in zip(prior[::2],prior[1::2])}
+            for k, n in fields.items(): current[k] = current.get(k,0) + n
+            ucmd("HSET", key, *(part for pair in current.items() for part in pair))
+
+QUIZ_STATS_PENDING = {}
+QUIZ_STATS_LIMIT = 300
+
+def _quiz_stat(chat, *fields):
+    with PEND_LOCK:
+        if chat not in QUIZ_STATS_PENDING and len(QUIZ_STATS_PENDING) >= QUIZ_STATS_LIMIT: return
+        rec = QUIZ_STATS_PENDING.setdefault(chat, {})
+        for field in fields: rec[field] = rec.get(field, 0) + 1
+
+def quiz_owner_stats(m):
+    chat = m["chat"]["id"]
+    if m["chat"].get("type") != "private" or (m.get("from") or {}).get("id") != OWNER_ID: return False
+    if (m.get("text") or "").strip().lower().split("@")[0] != "/quizstats": return False
+    if not allowed(chat, "quizstats", 2, 60): return True
+    flush_counts()
+    groups = active_groups()
+    if groups is None:
+        send(chat, "مش قادر أقرأ إحصائيات المسابقات هسا.")
+        return True
+    totals = {}
+    activity = []
+    for gid in groups:
+        raw = ucmd("HGETALL", f"siraj:qmetrics:{gid}")
+        if raw is None: continue
+        vals = {k: int(v) for k,v in zip(raw[::2],raw[1::2])}
+        for k,v in vals.items(): totals[k] = totals.get(k,0) + v
+        activity.append((gid, vals.get("answers",0)))
+    categories = sorted(((key[4:], n) for key,n in totals.items() if key.startswith("cat:")), key=lambda x: (-x[1],x[0]))[:3]
+    text = ["لوحة مسابقات سراج", f"المجموعات المسجّلة النشطة: {len(groups)}", f"المجموعات المقروءة: {len(activity)}",
+            f"المسابقات: {totals.get('contest',0)}", f"الأسئلة السريعة: {totals.get('quick',0)}", f"أسئلة اليوم: {totals.get('daily',0)}",
+            f"التحديات المكتملة: {totals.get('duel',0)}", f"الإجابات الصحيحة المحتسبة: {totals.get('answers',0)}"]
+    if categories: text.append("أكثر الفئات لعبًا: " + "، ".join(f"{cat} ({n})" for cat,n in categories))
+    text.append("الأرقام من وقت تفعيل لوحة المسابقات. ما بخزّن نص الرسائل أو أسماء المشاركين للوحة.")
+    send(chat, "\n".join(text))
+    return True
 
 def stats_text():
     flush_counts()
@@ -1176,6 +1220,7 @@ def activity_denied(chat, mid):
 
 def on_message(m):
     chat = m["chat"]["id"]; mid = m["message_id"]
+    if quiz_owner_stats(m): return
     if OWNER_ID and m.get("from", {}).get("id") == OWNER_ID and m["chat"]["type"] == "private" and (m.get("text") or "").strip().lower() == "diag":
         w = tg("getWebhookInfo").get("result", {}); w.pop("url", None)
         return send(chat, json.dumps(w, ensure_ascii=False)[:3500])
@@ -1500,6 +1545,7 @@ def mention(uid, name):
 
 def add_points(chat, uid, name, n=1):
     if name: ucmd("HSET", f"siraj:an:{chat}", uid, name)
+    _quiz_stat(chat, "answers")
     total = ucmd("HINCRBY", f"siraj:pts:{chat}", uid, n)
     if total is not None:
         week = week_key()
@@ -1534,6 +1580,7 @@ def contest_start(chat, mid, n, cat=None):
         thread_id = getattr(TLS, "thread", None)
         threading.Thread(target=contest_run, args=(chat, qs, thread_id, slot), daemon=False).start()
         submitted = True
+        _quiz_stat(chat, "contest", "cat:" + (cat or "منوعات"))
     finally:
         if not submitted:
             if created:
@@ -1813,6 +1860,7 @@ def duel_run(chat, match, thread_id=None, slot=None):
             time.sleep(1.1)
         first, second = match.players
         a, b = match.scores[first], match.scores[second]
+        _quiz_stat(chat, "duel")
         result = "تعادل!" if a == b else "الفائز: " + match.names[0 if a > b else 1]
         send(chat, f"نتيجة التحدّي: {result}\n{match.names[0]}: {a}/5\n{match.names[1]}: {b}/5")
     finally:
@@ -1838,6 +1886,7 @@ def oneq_command(m, q):
     r = tg("sendPoll", chat_id=chat, question="سؤال سريع: " + q2, options=[{"text": option} for option in o2], type="quiz",
            correct_option_ids=[ci2], is_anonymous=False, open_period=60, **quiz_explanation(q2))
     if r.get("ok"):
+        _quiz_stat(chat, "quick", "cat:" + (cat or "منوعات"))
         POLLS[r["result"]["poll"]["id"]] = {"chat": chat, "ci": ci2, "first": False, "dq": True, "until": time.monotonic() + 75}
     else:
         send(chat, "تعذر إرسال السؤال.", mid)
@@ -2083,6 +2132,7 @@ def morning_post(chat):
            correct_option_ids=[ci2], is_anonymous=False, **quiz_explanation(q2))
     if r.get("ok"):
         POLLS[r["result"]["poll"]["id"]] = {"chat": chat, "ci": ci2, "first": False, "dq": True, "daily": bool(UP_URL and UP_TOK), "until": time.monotonic() + 2 * 86400}
+        _quiz_stat(int(chat), "daily")
         uset(f"siraj:daily:poll:{r['result']['poll']['id']}", json.dumps({"chat": chat, "ci": ci2, "dq": True}), ex=2 * 86400)
     else:
         print("scheduled daily poll rejected", chat, r.get("error_code"))
