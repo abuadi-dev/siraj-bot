@@ -331,7 +331,7 @@ def _telegram_result(method, chat, call):
 def tg(method, **kw):
     try:
         th = getattr(TLS, "thread", None)
-        if th and method in ("sendMessage", "sendChatAction", "sendVideo", "sendAudio", "sendDocument") and "message_thread_id" not in kw:
+        if th and method in ("sendMessage", "sendChatAction", "sendVideo", "sendAudio", "sendDocument", "sendPoll", "sendAnimation") and "message_thread_id" not in kw:
             kw["message_thread_id"] = th
         j = _telegram_result(method, kw.get("chat_id"), lambda: requests.post(f"{API}/{method}", json=kw, timeout=60))
         if not j.get("ok") and method.startswith("send"):
@@ -1468,9 +1468,11 @@ def contest_start(chat, mid, n, cat=None):
         CONTESTS[chat] = {"scores": {}, "names": {}, "fast": {}, "stop": False, "total": len(qs)}
     title = ("مسابقة %s" % cat) if cat else "مسابقة منوعات"
     send(chat, "تبدأ الآن %s من %d أسئلة.\nلكل سؤال %d ثانية، ولكل إجابة صحيحة نقطة، وصاحب أسرع إجابة صحيحة في كل سؤال يأخذ نقطتين.\nبالتوفيق للجميع." % (title, len(qs), CONTEST_ANSWER_SECONDS))
-    threading.Thread(target=contest_run, args=(chat, qs), daemon=False).start()
+    thread_id = getattr(TLS, "thread", None)
+    threading.Thread(target=contest_run, args=(chat, qs, thread_id), daemon=False).start()
 
-def contest_run(chat, qs):
+def contest_run(chat, qs, thread_id=None):
+    TLS.thread = thread_id
     poll_id = None
     try:
         time.sleep(4)
@@ -1483,19 +1485,21 @@ def contest_run(chat, qs):
                    correct_option_ids=[ci2], is_anonymous=False, open_period=CONTEST_ANSWER_SECONDS)
             if r.get("ok"):
                 poll_id = r["result"]["poll"]["id"]
-                POLLS[poll_id] = {"chat": chat, "ci": ci2, "first": False, "until": time.monotonic() + 22}
+                POLLS[poll_id] = {"chat": chat, "ci": ci2, "first": False, "until": time.monotonic() + CONTEST_ANSWER_SECONDS + CONTEST_INTERMISSION_SECONDS}
             else:
                 print("poll fail", r.get("description")); send(chat, "تعذر إرسال السؤال. تأكد أن لدي صلاحية إرسال الاستطلاعات."); break
             for _ in range(CONTEST_ANSWER_SECONDS + CONTEST_INTERMISSION_SECONDS):
                 time.sleep(1)
                 if CONTESTS.get(chat, {}).get("stop"): break
-            POLLS.pop(poll_id, None)
+            with CONTEST_LOCK:
+                POLLS.pop(poll_id, None)
             poll_id = None
         finish_contest(chat)
     except Exception as e: print("contest err", repr(e))
     finally:
         if poll_id is not None: POLLS.pop(poll_id, None)
         with CONTEST_LOCK: CONTESTS.pop(chat, None)
+        TLS.thread = None
 
 # ---------- animated winner celebration (opt-in avatar, one message, text fallback) ----------
 def _avatar_key(chat): return f"siraj:avatar_ok:{chat}"
@@ -1617,14 +1621,19 @@ def on_poll_answer(pa):
             add_points(chat, uid, nm, 1)
             send_html(chat, "إجابة صحيحة، وأول واحد: %s. أحسنت." % mention(uid, nm))
         return
-    c = CONTESTS.get(chat)
-    if not c: return
-    bonus = not ent.get("first")
-    if bonus: ent["first"] = True
-    if bonus: c["fast"][uid] = c["fast"].get(uid, 0) + 1
-    pts = 2 if bonus else 1
-    c["scores"][uid] = c["scores"].get(uid, 0) + pts
-    c["names"][uid] = nm
+    with CONTEST_LOCK:
+        c = CONTESTS.get(chat)
+        if not c or c.get("stop") or POLLS.get(pid) is not ent: return
+        credited = ent.setdefault("credited", set())
+        if uid in credited: return
+        credited.add(uid)
+        bonus = not ent.get("first")
+        if bonus:
+            ent["first"] = True
+            c["fast"][uid] = c["fast"].get(uid, 0) + 1
+        pts = 2 if bonus else 1
+        c["scores"][uid] = c["scores"].get(uid, 0) + pts
+        c["names"][uid] = nm
     add_points(chat, uid, nm, pts)
 
 def contest_cat(qn):

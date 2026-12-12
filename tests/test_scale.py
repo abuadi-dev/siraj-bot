@@ -99,3 +99,15 @@ class Scale(unittest.TestCase):
             self.assertTrue(bot.queue_update({"update_id": 3}))
             for callback in captured[1:]: callback()
             self.assertEqual(bot.WEBHOOK_QUEUED, 0)
+
+    def test_duplicate_vote_does_not_change_round_score(self):
+        state = {"scores": {}, "names": {}, "fast": {}, "stop": False}
+        poll = {"chat": -99, "ci": 1, "first": False}
+        first = {'poll_id': 'round', 'user': {'id': 1, 'first_name': 'عمر'}, 'option_ids': [1]}
+        second = {'poll_id': 'round', 'user': {'id': 2, 'first_name': 'ليلى'}, 'option_ids': [1]}
+        with patch.object(bot, 'CONTESTS', {-99: state}), patch.object(bot, 'POLLS', {'round': poll}), patch.object(bot, 'add_points') as add:
+            bot.on_poll_answer(first)
+            bot.on_poll_answer(first)
+            bot.on_poll_answer(second)
+            self.assertEqual(state['scores'], {1: 2, 2: 1})
+            self.assertEqual(add.call_count, 2)
