@@ -1,8 +1,11 @@
 import os, re, json, time, random, tempfile, threading, glob, signal, base64
 import datetime, html as _html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from concurrent.futures import ThreadPoolExecutor
+from collections import OrderedDict
 import requests, sys
 from audio_catalog import CATALOG
+from outbound import SendGate
 try:
     from zoneinfo import ZoneInfo
     GAZA_TZ = ZoneInfo("Asia/Gaza")
@@ -170,6 +173,8 @@ def allowed(chat, kind, limit, window=600):
 
 OWNER_ID = int(os.environ.get("OWNER_ID", "1700794283") or 1700794283)
 PEND = {}; PEND_LOCK = threading.Lock(); LAST_FLUSH = [time.time()]
+PEND_PROFILES = {}; PEND_STATUS = {}
+ACTIVITY_FLUSH_SECONDS = 14400
 
 def ucmd(*args):
     if not (UP_URL and UP_TOK): return None
@@ -192,7 +197,6 @@ def reg_group(chat, title, added_by=None, active=True):
 
 KNOWN = {}
 PENDU = {}   # chat -> {uid: pending message count}
-PU_TS = {}   # (chat, uid) -> last profile push to Redis
 
 def clean_full_name(u):
     """Full display name: first + last, letters and spaces only."""
@@ -202,18 +206,13 @@ def clean_full_name(u):
     return re.sub(r"\s+", " ", n).strip() or clean_name(u.get("first_name")) or "مشارك"
 
 def track_user(m):
-    """Remember the writer: name, last-write time, total and weekly activity. Batched + throttled."""
+    """Coalesce author snapshots for one write per active chat per flush."""
     chat = m["chat"]["id"]; u = m.get("from") or {}; uid = u.get("id")
     if not uid or u.get("is_bot"): return
-    now = time.time()
-    if now - PU_TS.get((chat, uid), 0) > 300:
-        PU_TS[(chat, uid)] = now
-        nm = clean_full_name(u)
-        ucmd("HSET", f"siraj:pu:{chat}", uid, json.dumps({"name": nm, "last": int(now)}, ensure_ascii=False))
-        ucmd("HSET", f"siraj:an:{chat}", uid, nm)
-        ucmd("HDEL", f"siraj:joined:{chat}", uid)  # wrote at least once: no longer a silent newcomer
     with PEND_LOCK:
-        d = PENDU.setdefault(chat, {})
+        PEND_PROFILES.setdefault(chat, {})[uid] = {
+            "name": clean_full_name(u), "last": int(time.time())}
+        d = PENDU.setdefault((chat, week_key()), {})
         d[uid] = d.get(uid, 0) + 1
 
 def count_msg(m):
@@ -223,28 +222,50 @@ def count_msg(m):
         if ucmd("HEXISTS", "siraj:groups", chat) != 1: reg_group(chat, m["chat"].get("title"))
     track_user(m)
     with PEND_LOCK:
-        PEND[chat] = PEND.get(chat, 0) + 1
-        due = sum(PEND.values()) >= 25 or time.time() - LAST_FLUSH[0] > 120
-        if not due: return
-        batch = dict(PEND); PEND.clear(); LAST_FLUSH[0] = time.time()
-        ub = {c: dict(d) for c, d in PENDU.items()}; PENDU.clear()
-    for c, n in batch.items():
-        ucmd("HINCRBY", "siraj:cnt", c, n)
-        ucmd("HINCRBY", f"siraj:dayc:{c}", day_key(), n)
-        ucmd("EXPIRE", f"siraj:dayc:{c}", 4 * 86400)
-    for c, d in ub.items():
-        for u, n in d.items():
-            ucmd("HINCRBY", f"siraj:act:{c}", u, n)
-            ucmd("HINCRBY", f"siraj:actw:{c}:{week_key()}", u, n)
-            ucmd("EXPIRE", f"siraj:actw:{c}:{week_key()}", 10 * 86400)
+        k = (chat, day_key())
+        PEND[k] = PEND.get(k, 0) + 1
 
+ACTIVITY_TTL = set()
+
+def _add_daily_count(chat, day, n):
+    key = f"siraj:activity:day:{chat}:{day}"
+    if ucmd("INCRBY", key, n) is not None and key not in ACTIVITY_TTL:
+        if ucmd("EXPIRE", key, 3 * 86400) == 1:
+            if len(ACTIVITY_TTL) >= 800: ACTIVITY_TTL.clear()
+            ACTIVITY_TTL.add(key)
+
+def _add_to_bucket(key, bucket, updates):
+    # Serialize this per-group merge with FLUSH_LOCK inside the single web process.
+    raw = uget(key)
+    try: obj = json.loads(raw) if raw else {}
+    except (TypeError, ValueError): obj = {}
+    if obj.get("bucket") != bucket:
+        obj = {"bucket": bucket, "counts": {}}
+    counts = obj["counts"]
+    for uid, n in updates.items():
+        uid = str(uid)
+        counts[uid] = int(counts.get(uid, 0)) + n
+    uset(key, json.dumps(obj, separators=(",", ":")), ex=10 * 86400)
+
+FLUSH_LOCK = threading.Lock()
 def flush_counts():
-    with PEND_LOCK:
-        batch = dict(PEND); PEND.clear(); LAST_FLUSH[0] = time.time()
-        ub = {c: dict(d) for c, d in PENDU.items()}; PENDU.clear()
-    for c, n in batch.items(): ucmd("HINCRBY", "siraj:cnt", c, n)
-    for c, d in ub.items():
-        for u, n in d.items(): ucmd("HINCRBY", f"siraj:act:{c}", u, n)
+    with FLUSH_LOCK:
+        with PEND_LOCK:
+            batch = dict(PEND); PEND.clear(); LAST_FLUSH[0] = time.time()
+            ub = dict(PENDU); PENDU.clear()
+            profiles = dict(PEND_PROFILES); PEND_PROFILES.clear()
+            status = dict(PEND_STATUS); PEND_STATUS.clear()
+        for (c, day), n in batch.items():
+            ucmd("HINCRBY", "siraj:cnt", c, n)
+            _add_daily_count(c, day, n)
+        for (c, week), people in ub.items():
+            _add_to_bucket(f"siraj:activity:week:{c}:{int(week[-2:]) % 3}", week, people)
+        for c, people in profiles.items():
+            for start in range(0, len(people), 150):
+                entries = list(people.items())[start:start + 150]
+                ucmd("HSET", f"siraj:pu:{c}", *(item for uid, obj in entries for item in (uid, json.dumps(obj, ensure_ascii=False))))
+        for c, fields in status.items():
+            ucmd("HSET", f"siraj:gs:{c}", *(item for pair in fields.items() for item in pair))
 
 def stats_text():
     flush_counts()
@@ -288,21 +309,31 @@ def send_long(chat, text):
     for p in parts: send(chat, p.rstrip())
 
 TLS = threading.local()
-GS_LAST = {}
 def gs_set(chat, field, val, throttle=0):
-    try:
-        k = (chat, field)
-        if throttle and time.time() - GS_LAST.get(k, 0) < throttle: return
-        GS_LAST[k] = time.time()
-        ucmd("HSET", f"siraj:gs:{chat}", field, val)
-    except Exception: pass
+    with PEND_LOCK:
+        PEND_STATUS.setdefault(str(chat), {})[field] = val
+SEND_GATE = SendGate()
+
+def _telegram_result(method, chat, call):
+    limited = method.startswith("send") and method != "sendChatAction" and chat is not None
+    if limited: SEND_GATE.wait(chat)
+    r = call()
+    j = r.json()
+    if limited and j.get("error_code") == 429:
+        retry = SEND_GATE.backoff((j.get("parameters") or {}).get("retry_after"))
+        if retry is not None and retry <= 8:
+            SEND_GATE.wait(chat)
+            j = call().json()
+            if j.get("error_code") == 429:
+                SEND_GATE.backoff((j.get("parameters") or {}).get("retry_after"))
+    return j
+
 def tg(method, **kw):
     try:
         th = getattr(TLS, "thread", None)
         if th and method in ("sendMessage", "sendChatAction", "sendVideo", "sendAudio", "sendDocument") and "message_thread_id" not in kw:
             kw["message_thread_id"] = th
-        r = requests.post(f"{API}/{method}", json=kw, timeout=60)
-        j = r.json()
+        j = _telegram_result(method, kw.get("chat_id"), lambda: requests.post(f"{API}/{method}", json=kw, timeout=60))
         if not j.get("ok") and method.startswith("send"):
             print("tg fail", method, kw.get("chat_id"), j.get("error_code"), j.get("description"))
             threading.Thread(target=gs_set, args=(kw.get("chat_id"), "err", "%s %s %s" % (time.strftime("%m-%d %H:%M", time.gmtime()), j.get("error_code"), (j.get("description") or "")[:80])), daemon=True).start()
@@ -331,9 +362,10 @@ def upload(method, field, chat, path, reply_to=None, **extra):
     data = {"chat_id": chat, **extra}
     if getattr(TLS, "thread", None): data["message_thread_id"] = TLS.thread
     if reply_to: data["reply_parameters"] = json.dumps({"message_id": reply_to, "allow_sending_without_reply": True})
-    with open(path, "rb") as f:
-        r = requests.post(f"{API}/{method}", data=data, files={field: f}, timeout=300)
-    return r.json()
+    def post():
+        with open(path, "rb") as f:
+            return requests.post(f"{API}/{method}", data=data, files={field: f}, timeout=300)
+    return _telegram_result(method, chat, post)
 
 # ---------- AI ----------
 MODEL_COOL = {}
@@ -1199,29 +1231,59 @@ def on_message(m):
             t = re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]", "", t).strip()
             return human_send(chat, kas(t) if g == "f" else masc(t), mid)
         except Exception as e: print("news err", repr(e))
-    print("q", chat, (q or "")[:60].replace("\n", " "))  # short debug trace (Render logs rotate)
+    print("ai reply route", chat, mid)
     t = ai_reply(chat, q or "مرحبا", who=who, uid=uid, fem=(g == "f")) if q else None
     out = finalize_reply(chat, uid, nm, t or (random.choice(FIXED_CHAT) if not q else BUSY_MSG), first, place_ok)
     human_send(chat, kas(out) if g == "f" else masc(out), mid)
 
-SEEN = {}; INFLIGHT = set(); SHUTTING = False
+SEEN = OrderedDict(); INFLIGHT = set(); SHUTTING = False
+WEBHOOK_LIMIT = 96
+WEBHOOK_QUEUED = 0
+WEBHOOK_SLOTS = threading.BoundedSemaphore(WEBHOOK_LIMIT)
+WEBHOOK_WORKERS = ThreadPoolExecutor(max_workers=16, thread_name_prefix="telegram")
 
-def is_dup(uid_):
+def queue_update(upd):
+    global WEBHOOK_QUEUED
+    with LOCK:
+        if SHUTTING or not WEBHOOK_SLOTS.acquire(blocking=False): return False
+        WEBHOOK_QUEUED += 1
+    def release():
+        global WEBHOOK_QUEUED
+        with LOCK:
+            WEBHOOK_QUEUED -= 1
+            WEBHOOK_SLOTS.release()
+    def run():
+        try: handle(upd)
+        finally: release()
+    try:
+        WEBHOOK_WORKERS.submit(run)
+        return True
+    except RuntimeError:
+        release()
+        return False
+
+def is_dup(uid_, durable=False):
     if uid_ is None: return False
     now = time.time()
     with LOCK:
-        for k in [k for k, t in SEEN.items() if now - t > 900]: SEEN.pop(k, None)
+        while SEEN and (now - next(iter(SEEN.values())) > 900 or len(SEEN) >= 8192):
+            SEEN.popitem(last=False)
         if uid_ in SEEN: return True
         SEEN[uid_] = now
-    if UP_URL and UP_TOK:  # survives restarts and overlapping instances
+    if durable and UP_URL and UP_TOK:  # preserve dedup across restarts for commands and votes
         try:
             r = requests.get(f"{UP_URL}/set/siraj:upd:{uid_}/1/EX/900/NX", headers={"Authorization": f"Bearer {UP_TOK}"}, timeout=4)
-            if r.json().get("result") is None: return True
+            data = r.json()
+            if r.ok and "result" in data and data["result"] is None: return True
+            if not r.ok or "error" in data: print("dedup store unavailable", r.status_code)
         except Exception: pass
     return False
 
 def handle(upd):
-    if is_dup(upd.get("update_id")): return
+    message = upd.get("message") or {}
+    # Routine group messages do not require a network round-trip before routing.
+    important = not message or (bool(message.get("chat")) and addressed(message))
+    if is_dup(upd.get("update_id"), durable=important): return
     t = threading.current_thread()
     with LOCK: INFLIGHT.add(t)
     try:
@@ -1409,6 +1471,7 @@ def contest_start(chat, mid, n, cat=None):
     threading.Thread(target=contest_run, args=(chat, qs), daemon=False).start()
 
 def contest_run(chat, qs):
+    poll_id = None
     try:
         time.sleep(4)
         for i, (q, opts, ci) in enumerate(qs):
@@ -1418,15 +1481,20 @@ def contest_run(chat, qs):
             o2 = [opts[k] for k in order]; ci2 = order.index(ci)
             r = tg("sendPoll", chat_id=chat, question="السؤال %d من %d: %s" % (i + 1, len(qs), q), options=[{"text": option} for option in o2], type="quiz",
                    correct_option_ids=[ci2], is_anonymous=False, open_period=CONTEST_ANSWER_SECONDS)
-            if r.get("ok"): POLLS[r["result"]["poll"]["id"]] = {"chat": chat, "ci": ci2, "first": False}
+            if r.get("ok"):
+                poll_id = r["result"]["poll"]["id"]
+                POLLS[poll_id] = {"chat": chat, "ci": ci2, "first": False, "until": time.monotonic() + 22}
             else:
                 print("poll fail", r.get("description")); send(chat, "تعذر إرسال السؤال. تأكد أن لدي صلاحية إرسال الاستطلاعات."); break
             for _ in range(CONTEST_ANSWER_SECONDS + CONTEST_INTERMISSION_SECONDS):
                 time.sleep(1)
                 if CONTESTS.get(chat, {}).get("stop"): break
+            POLLS.pop(poll_id, None)
+            poll_id = None
         finish_contest(chat)
     except Exception as e: print("contest err", repr(e))
     finally:
+        if poll_id is not None: POLLS.pop(poll_id, None)
         with CONTEST_LOCK: CONTESTS.pop(chat, None)
 
 # ---------- animated winner celebration (opt-in avatar, one message, text fallback) ----------
@@ -1521,8 +1589,17 @@ def finish_contest(chat):
     except Exception: pass
 
 def on_poll_answer(pa):
-    ent = POLLS.get(pa.get("poll_id"))
-    if not ent: return
+    pid = pa.get("poll_id")
+    if not pid or not pa.get("option_ids"): return
+    ent = POLLS.get(pid)
+    if ent and ent.get("until", float("inf")) <= time.monotonic():
+        POLLS.pop(pid, None)
+        return
+    if not ent:
+        raw = uget(f"siraj:daily:poll:{pid}")
+        if not raw: return
+        try: ent = POLLS.setdefault(pid, dict(json.loads(raw), restored_daily=True, until=time.monotonic() + 2 * 86400))
+        except (TypeError, ValueError): return
     chat, ci = ent["chat"], ent["ci"]
     u = pa.get("user") or {}
     uid = u.get("id")
@@ -1530,7 +1607,12 @@ def on_poll_answer(pa):
     nm = clean_full_name(u)
     if ent.get("dq"):  # سؤال اليوم / سؤال سريع: أول إجابة صحيحة تُعلن فوراً
         if not ent.get("first"):
-            ent["first"] = True
+            with CONTEST_LOCK:
+                if ent.get("first"): return
+                if ent.get("daily") or ent.get("restored_daily"):
+                    claim = ucmd("SET", f"siraj:daily:won:{pid}", "1", "NX", "EX", 2 * 86400)
+                    if claim != "OK": return
+                ent["first"] = True
             uset(f"siraj:dq:{chat}", json.dumps({"uid": uid, "name": nm}, ensure_ascii=False), ex=3 * 86400)
             add_points(chat, uid, nm, 1)
             send_html(chat, "إجابة صحيحة، وأول واحد: %s. أحسنت." % mention(uid, nm))
@@ -1582,7 +1664,7 @@ def oneq_command(m, q):
     r = tg("sendPoll", chat_id=chat, question="سؤال سريع: " + q2, options=[{"text": option} for option in o2], type="quiz",
            correct_option_ids=[ci2], is_anonymous=False, open_period=60)
     if r.get("ok"):
-        POLLS[r["result"]["poll"]["id"]] = {"chat": chat, "ci": ci2, "first": False, "dq": True}
+        POLLS[r["result"]["poll"]["id"]] = {"chat": chat, "ci": ci2, "first": False, "dq": True, "until": time.monotonic() + 75}
     else:
         send(chat, "تعذر إرسال السؤال.", mid)
     return True
@@ -1637,6 +1719,7 @@ def week_key(dt=None):
 
 SET_CACHE = {}
 def get_setting(chat, key, default="1"):
+    chat = str(chat)
     hit = SET_CACHE.get((chat, key))
     if hit and time.time() - hit[0] < 600: return hit[1]
     v = ucmd("HGET", f"siraj:set:{chat}", key)
@@ -1644,11 +1727,13 @@ def get_setting(chat, key, default="1"):
     SET_CACHE[(chat, key)] = (time.time(), v)
     return v
 def set_setting(chat, key, val):
+    chat = str(chat)
     SET_CACHE[(chat, key)] = (time.time(), val)
     ucmd("HSET", f"siraj:set:{chat}", key, val)
 
 def active_groups():
-    groups = ucmd("HGETALL", "siraj:groups") or []
+    groups = ucmd("HGETALL", "siraj:groups")
+    if groups is None: return None
     out = []
     for i in range(0, len(groups) - 1, 2):
         try: d = json.loads(groups[i + 1])
@@ -1657,13 +1742,41 @@ def active_groups():
     return out
 
 def group_active_today(chat):
-    try: return int(ucmd("HGET", f"siraj:dayc:{chat}", day_key()) or 0) > 0
-    except Exception: return False
+    day = day_key()
+    with PEND_LOCK:
+        if PEND.get((int(chat), day), 0): return True
+    try:
+        if int(uget(f"siraj:activity:day:{chat}:{day}") or 0): return True
+        return int(ucmd("HGET", f"siraj:dayc:{chat}", day) or 0) > 0
+    except (ValueError, TypeError, KeyError): return False
 
-def sched_done(chat, job):
-    return uget(f"siraj:sched:{chat}:{job}") == day_key()
+SCHED_DONE = set()
+SCHED_WINDOWS = (("morning", 8, 5, 60, None), ("nudge", 13, 0, 60, None),
+                 ("weekly", 17, 0, 60, 4), ("evening", 20, 5, 60, None))
+
+def sched_key(chat, job):
+    return f"siraj:sched:{chat}:{job}"
+
 def sched_mark_done(chat, job):
-    uset(f"siraj:sched:{chat}:{job}", day_key(), ex=2 * 86400)
+    day = day_key()
+    SCHED_DONE.add((str(chat), job, day))
+    uset(sched_key(chat, job), day, ex=2 * 86400)
+
+def _sched_candidates(chats, job, day):
+    # Keep Redis as the restart-safe completion record. Read strings in batches,
+    # including mute state, rather than making one call per group while idle.
+    pending = [str(chat) for chat in chats if (str(chat), job, day) not in SCHED_DONE]
+    for i in range(0, len(pending), 50):
+        batch = pending[i:i + 50]
+        keys = [key for chat in batch for key in (sched_key(chat, job), f"siraj:mute:{chat}")]
+        state = ucmd("MGET", *keys)
+        if not isinstance(state, list) or len(state) != len(keys):
+            raise RuntimeError("schedule storage unavailable")  # retry before posting any group
+        for chat, done, muted in zip(batch, state[::2], state[1::2]):
+            if done == day:
+                SCHED_DONE.add((chat, job, day))
+            elif muted != "1":
+                yield chat
 
 def morning_post(chat):
     doy = int(datetime.datetime.now(GAZA_TZ).strftime("%j"))
@@ -1676,7 +1789,10 @@ def morning_post(chat):
     r = tg("sendPoll", chat_id=chat, question="سؤال اليوم: " + q2, options=[{"text": option} for option in o2], type="quiz",
            correct_option_ids=[ci2], is_anonymous=False)
     if r.get("ok"):
-        POLLS[r["result"]["poll"]["id"]] = {"chat": chat, "ci": ci2, "first": False, "dq": True}
+        POLLS[r["result"]["poll"]["id"]] = {"chat": chat, "ci": ci2, "first": False, "dq": True, "daily": bool(UP_URL and UP_TOK), "until": time.monotonic() + 2 * 86400}
+        uset(f"siraj:daily:poll:{r['result']['poll']['id']}", json.dumps({"chat": chat, "ci": ci2, "dq": True}), ex=2 * 86400)
+    else:
+        print("scheduled daily poll rejected", chat, r.get("error_code"))
     sched_mark_done(chat, "morning")
 
 def evening_post(chat):
@@ -1695,14 +1811,29 @@ def evening_post(chat):
     sched_mark_done(chat, "evening")
 
 def weekly_post(chat):
-    rows = ucmd("HGETALL", f"siraj:actw:{chat}:{week_key()}") or []
+    week = week_key()
+    rows = ucmd("HGETALL", f"siraj:actw:{chat}:{week}") or []
+    counts = {u: int(n) for u, n in zip(rows[::2], rows[1::2])}
+    try:
+        d = json.loads(uget(f"siraj:activity:week:{chat}:{int(week[-2:]) % 3}") or "{}")
+        if d.get("bucket") == week:
+            for uid, n in d["counts"].items(): counts[uid] = counts.get(uid, 0) + int(n)
+    except (ValueError, TypeError, KeyError): pass
+    with PEND_LOCK:
+        for uid, n in PENDU.get((int(chat), week), {}).items(): counts[str(uid)] = counts.get(str(uid), 0) + n
+    rows = [item for pair in counts.items() for item in pair]
     pts = ucmd("HGETALL", f"siraj:pts:{chat}") or []
     if not rows and not pts: return
     an = ucmd("HGETALL", f"siraj:an:{chat}") or []
     names = {an[i]: an[i + 1] for i in range(0, len(an) - 1, 2)}
     medals = ["الأول", "الثاني", "الثالث"]
     lines = ["ملخص الأسبوع في المجموعة:", ""]
-    act = sorted(((rows[i], int(rows[i + 1])) for i in range(0, len(rows) - 1, 2)), key=lambda kv: -kv[1])[:3]
+    act = sorted(counts.items(), key=lambda kv: -kv[1])[:3]
+    if act:
+        prof = ucmd("HMGET", f"siraj:pu:{chat}", *(uid for uid, _ in act)) or []
+        for (uid, _), raw in zip(act, prof):
+            try: names[uid] = json.loads(raw or "{}").get("name") or names.get(uid)
+            except (TypeError, ValueError): pass
     if act:
         lines.append("الأكثر تفاعلاً هذا الأسبوع:")
         for j, (u, n) in enumerate(act):
@@ -1731,16 +1862,21 @@ def nudge_lurkers(chat):
     if not group_active_today(chat): return
     now = time.time()
     cands = {}
+    with PEND_LOCK:
+        pending_writers = {str(uid) for uid in PEND_PROFILES.get(int(chat), {})}
     pu = ucmd("HGETALL", f"siraj:pu:{chat}") or []
     for i in range(0, len(pu) - 1, 2):
         try: d = json.loads(pu[i + 1])
         except Exception: continue
-        if now - d.get("last", 0) > 5 * 86400: cands[pu[i]] = d.get("name") or "عضو"
+        if pu[i] not in pending_writers and now - d.get("last", 0) > 5 * 86400:
+            cands[pu[i]] = d.get("name") or "عضو"
+    seen_writers = set(pu[::2]) | pending_writers
     jo = ucmd("HGETALL", f"siraj:joined:{chat}") or []
     for i in range(0, len(jo) - 1, 2):
         try: d = json.loads(jo[i + 1])
         except Exception: continue
-        if now - d.get("ts", 0) > 2 * 86400: cands.setdefault(jo[i], d.get("name") or "عضو")
+        if now - d.get("ts", 0) > 2 * 86400 and jo[i] not in seen_writers:
+            cands.setdefault(jo[i], d.get("name") or "عضو")
     if not cands:
         sched_mark_done(chat, "nudge"); return
     nj = ucmd("HGETALL", f"siraj:nj:{chat}") or []
@@ -1765,28 +1901,45 @@ def nudge_lurkers(chat):
         time.sleep(3)
     sched_mark_done(chat, "nudge")
 
+def scheduler_tick(now, completed):
+    day = day_key(now)
+    due = [job for job, hour, start, stop, weekday in SCHED_WINDOWS
+           if now.hour == hour and start <= now.minute < stop and (weekday is None or now.weekday() == weekday)
+           and (day, job) not in completed]
+    if not due or not QB: return
+    SCHED_DONE.intersection_update({x for x in SCHED_DONE if x[2] == day})
+    jobs = {"morning": morning_post, "weekly": weekly_post, "evening": evening_post, "nudge": nudge_lurkers}
+    chats = active_groups()
+    if chats is None: return
+    for job in due:
+        # One scan per window. Per-group jobs are concurrent but bounded;
+        # SendGate spaces output across chats with headroom for deploy overlap.
+        candidates = list(_sched_candidates(chats, job, day))
+        enabled = "nudge" if job == "nudge" else "posts"
+        def run(chat):
+            try:
+                if get_setting(chat, enabled, "1") != "0": jobs[job](chat)
+            except Exception as e:
+                print("scheduled job failed", job, chat, type(e).__name__)
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="scheduled") as workers:
+            list(workers.map(run, candidates))
+        completed.add((day, job))
+
 def scheduler_loop():
     time.sleep(20)
+    completed = set()
     while True:
         try:
             now = datetime.datetime.now(GAZA_TZ)
-            if QB:
-                for chat in active_groups():
-                    if legacy_auto_quiet(chat): continue
-                    if get_setting(chat, "posts", "1") != "0":
-                        if now.hour == 8 and now.minute >= 5 and not sched_done(chat, "morning"):
-                            try: morning_post(chat)
-                            except Exception as e: print("morning err", chat, repr(e))
-                        if now.hour == 20 and now.minute >= 5 and not sched_done(chat, "evening"):
-                            try: evening_post(chat)
-                            except Exception as e: print("evening err", chat, repr(e))
-                        if now.weekday() == 4 and now.hour == 17 and not sched_done(chat, "weekly"):
-                            try: weekly_post(chat)
-                            except Exception as e: print("weekly err", chat, repr(e))
-                    if get_setting(chat, "nudge", "1") != "0" and now.hour == 13 and not sched_done(chat, "nudge"):
-                        try: nudge_lurkers(chat)
-                        except Exception as e: print("nudge err", chat, repr(e))
-        except Exception as e: print("sched err", repr(e))
+            today = day_key(now)
+            mono = time.monotonic()
+            for pid, state in POLLS.copy().items():
+                if state.get("until", float("inf")) <= mono:
+                    POLLS.pop(pid, None)
+            completed.intersection_update({x for x in completed if x[0] == today})
+            scheduler_tick(now, completed)
+        except Exception as e:
+            print("scheduler error", type(e).__name__)
         time.sleep(60)
 
 def keepalive_loop():
@@ -2078,13 +2231,15 @@ class H(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))
             return
-        ok = self.path == f"/hook/{SECRET}"
-        if ok and SHUTTING:
-            self.send_response(503); self.end_headers(); return  # Telegram redelivers this later
-        self.send_response(200 if ok else 403); self.end_headers()
-        if ok:
-            try: threading.Thread(target=handle, args=(json.loads(body),), daemon=False).start()
-            except Exception as e: print("bad body", e)
+        if self.path != f"/hook/{SECRET}":
+            self.send_response(403); self.end_headers(); return
+        try:
+            update = json.loads(body)
+            if not isinstance(update, dict) or "update_id" not in update: raise ValueError
+        except (ValueError, TypeError):
+            self.send_response(400); self.end_headers(); return
+        # A full queue must not acknowledge an update it cannot keep.
+        self.send_response(200 if queue_update(update) else 503); self.end_headers()
 
 if __name__ == "__main__":
     me = tg("getMe")["result"]; BOT_USERNAME = me["username"]; BOT_ID = me["id"]
@@ -2093,6 +2248,12 @@ if __name__ == "__main__":
         print(tg("setWebhook", url=f"{host}/hook/{SECRET}", allowed_updates=["message", "callback_query", "my_chat_member", "poll_answer"], drop_pending_updates=False))
     threading.Thread(target=scheduler_loop, daemon=True).start()
     threading.Thread(target=keepalive_loop, daemon=True).start()
+    def activity_loop():
+        while True:
+            time.sleep(ACTIVITY_FLUSH_SECONDS)
+            try: flush_counts()
+            except Exception as exc: print("activity flush error", type(exc).__name__)
+    threading.Thread(target=activity_loop, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", 10000))), H)
     def _term(*a):
         global SHUTTING
@@ -2101,8 +2262,10 @@ if __name__ == "__main__":
             end = time.time() + 40  # finish in-flight replies before exit
             while time.time() < end:
                 with LOCK:
-                    if not INFLIGHT: break
+                    if not INFLIGHT and not WEBHOOK_QUEUED: break
                 time.sleep(0.5)
+            try: flush_counts()
+            except Exception as exc: print("shutdown flush error", type(exc).__name__)
             os._exit(0)
         threading.Thread(target=stop, daemon=True).start()
     signal.signal(signal.SIGTERM, _term)
