@@ -216,19 +216,21 @@ class Entertainment(unittest.TestCase):
         texts = [c.kwargs["text"] for c in bot.tg.call_args_list if c.args[0] == "sendMessage"]
         self.assertEqual(sum("الفائز الأول" in t for t in texts), 1)
 
-    def test_avatar_is_opt_in_only(self):
-        with patch.object(bot, "ucmd", return_value=None), patch.object(bot, "tg") as t:
+    def test_avatar_default_on_unless_opted_out(self):
+        with patch.object(bot, "ucmd", return_value="off"), patch.object(bot, "tg") as t:
             self.assertIsNone(bot._winner_avatar(-91, 9))
             t.assert_not_called()
-        with patch.object(bot, "ucmd", return_value="1"), patch.object(bot, "tg", return_value={"result": {"photos": []}}) as t:
+        with patch.object(bot, "ucmd", return_value=None), patch.object(bot, "tg", return_value={"result": {"photos": []}}) as t:
             self.assertIsNone(bot._winner_avatar(-91, 9))
             self.assertEqual(t.call_args.args[0], "getUserProfilePhotos")
+        with patch.object(bot, "ucmd", return_value=None), patch.object(bot, "tg", side_effect=RuntimeError("x")):
+            self.assertIsNone(bot._winner_avatar(-91, 9))
 
-    def test_avatar_opt_in_commands_only_affect_sender(self):
+    def test_avatar_opt_out_commands_only_affect_sender(self):
         with patch.object(bot, "ucmd") as u:
-            bot.on_message(msg("سراج اظهر صورتي بالفوز"))
-            self.assertEqual(u.call_args.args, ("HSET", "siraj:avatar_ok:-91", 9, 1))
             bot.on_message(msg("سراج لا تظهر صورتي"))
+            self.assertEqual(u.call_args.args, ("HSET", "siraj:avatar_ok:-91", 9, "off"))
+            bot.on_message(msg("سراج اظهر صورتي بالفوز"))
             self.assertEqual(u.call_args.args, ("HDEL", "siraj:avatar_ok:-91", 9))
 
 

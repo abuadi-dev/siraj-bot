@@ -1450,17 +1450,17 @@ def avatar_optin_command(m, q):
     chat = m["chat"]["id"]; uid = (m.get("from") or {}).get("id")
     if not uid: return False
     if off:
-        ucmd("HDEL", _avatar_key(chat), uid)
+        ucmd("HSET", _avatar_key(chat), uid, "off")
         send(chat, "تمام، ما رح تظهر صورتك في بطاقة الفوز.", m["message_id"])
     else:
-        ucmd("HSET", _avatar_key(chat), uid, 1)
+        ucmd("HDEL", _avatar_key(chat), uid)
         send(chat, "تمام، إذا فزت بمسابقة رح تظهر صورة حسابك في بطاقة الفوز. لإلغاء ذلك اكتب: سراج لا تظهر صورتي.", m["message_id"])
     return True
 
 def _winner_avatar(chat, uid):
-    """Profile photo only for users who opted in. Any failure means no picture."""
+    """Profile photo shown by default (only what Telegram returns to the bot). A user who wrote the opt-out phrase is skipped. Any failure means no picture."""
     try:
-        if ucmd("HGET", _avatar_key(chat), uid) != "1": return None
+        if ucmd("HGET", _avatar_key(chat), uid) == "off": return None
         ph = tg("getUserProfilePhotos", user_id=uid, limit=1)
         sizes = ((ph.get("result") or {}).get("photos") or [[]])[0]
         if not sizes: return None
