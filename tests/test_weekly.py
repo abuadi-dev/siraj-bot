@@ -36,8 +36,8 @@ class Weekly(unittest.TestCase):
         self.assertIsNone(bot.player_title(600)[1])
         m = {'chat':{'id':-2},'message_id':8,'from':{'id':111}}
         with patch.multiple(bot, UP_URL='https://example.invalid', UP_TOK='offline'), \
-                patch.object(bot, 'allowed', return_value=True), patch.object(bot,'get_points',return_value=26) as points, \
+                patch.object(bot, 'allowed', return_value=True), patch.object(bot,'ucmd',return_value=['26']) as points, \
                 patch.object(bot,'send') as send:
             self.assertTrue(bot.player_rank_command(m,'رتبتي'))
-            points.assert_called_once_with(-2,111)
+            points.assert_called_once_with('HMGET','siraj:pts:-2',111)
             self.assertIn('49',send.call_args.args[1])

@@ -1795,7 +1795,14 @@ def player_rank_command(m, q):
     if not UP_URL or not UP_TOK:
         send(chat, "ترتيب اللاعبين مش متاح هسا. جرّب بعد شوي.", mid)
         return True
-    points = max(0, get_points(chat, uid))
+    result = ucmd("HMGET", f"siraj:pts:{chat}", uid)
+    if not isinstance(result, list) or len(result) != 1:
+        send(chat, "ترتيب اللاعبين مش متاح هسا. جرّب بعد شوي.", mid)
+        return True
+    try: points = max(0, int(result[0] or 0))
+    except (TypeError, ValueError):
+        send(chat, "مش قادر أجيب رصيدك هسا.", mid)
+        return True
     title, following = player_title(points)
     lines = [f"لقبك بهالمجموعة: {title}", f"رصيدك: {points} نقطة"]
     if following:
