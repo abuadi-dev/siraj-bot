@@ -1282,7 +1282,7 @@ def is_dup(uid_, durable=False):
 def handle(upd):
     message = upd.get("message") or {}
     # Routine group messages do not require a network round-trip before routing.
-    important = not message or (bool(message.get("chat")) and addressed(message))
+    important = "poll_answer" not in upd and (not message or (bool(message.get("chat")) and addressed(message)))
     if is_dup(upd.get("update_id"), durable=important): return
     t = threading.current_thread()
     with LOCK: INFLIGHT.add(t)
