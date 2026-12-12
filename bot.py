@@ -864,16 +864,16 @@ def is_admin(chat, uid, m=None):
     if r.get("ok"): ADM[(chat, uid)] = (time.time(), ok)
     return ok
 
-MUTED = {}
-def is_muted(chat):
-    if chat in MUTED: return MUTED[chat]
-    v = uget(f"siraj:mute:{chat}") == "1"
-    MUTED[chat] = v; return v
-def set_muted(chat, v):
-    MUTED[chat] = v
-    uset(f"siraj:mute:{chat}", "1" if v else "0")
-MUTE_RE = re.compile(r"^(?:اسكت|اسكتي|اسكتو|سكوت|صمت|لا ترد|ما ترد|بلاش ترد|توقف عن الرد|وقف رد|ولا كلمة)")
-UNMUTE_RE = re.compile(r"^(?:ارجع|رجع|فك الصمت|فك السكوت|احكي|رد علينا|اشتغل|مسموح ترد|بإمكانك الرد|ترد)")
+LEGACY_AUTO_QUIET = {}
+
+def legacy_auto_quiet(chat):
+    """Keep old silence preferences for unsolicited group activity only."""
+    chat = str(chat)
+    if chat not in LEGACY_AUTO_QUIET:
+        LEGACY_AUTO_QUIET[chat] = uget(f"siraj:mute:{chat}") == "1"
+    return LEGACY_AUTO_QUIET[chat]
+
+RETIRED_MUTE_RE = re.compile(r"^(?:اسكت|اسكتي|اسكتو|سكوت|صمت|لا ترد|ما ترد|بلاش ترد|توقف عن الرد|وقف رد|ولا كلمة|فك الصمت|فك السكوت)(?:\s|$)")
 ADMIN_HINT = ("المتحدث مشرف في هالمجموعة: نفّذ طلبه المعقول بأدب وبدون نقاش (رد، توضيح، تغيير الأسلوب، صياغة إعلان للمجموعة...) "
               "وجاوب بجملة قصيرة. بس بحدود القواعد: ممنوع شتائم أو إساءة أو محتوى جنسي أو إيموجي، وما تخترع حقائق، وما تحكي سياسة أو وطن إلا إذا طلب صراحة.")
 
@@ -1138,14 +1138,10 @@ def on_message(m):
     uid = m.get("from", {}).get("id", 0)
     adm = m["chat"]["type"] in ("group", "supergroup") and is_admin(chat, uid, m)
     if m["chat"]["type"] in ("group", "supergroup"):
-        if adm and MUTE_RE.search(q.strip()) and not (m.get("reply_to_message") and m["reply_to_message"].get("from", {}).get("id") not in (BOT_ID, None)):
-            set_muted(chat, True); return send(chat, ack(chat, "mute"), mid)
+        if adm and RETIRED_MUTE_RE.search(q.strip()):
+            return send(chat, "وضع سكوت سراج اتلغى. بضل أردّ لما تناديني.", mid)
         if adm and admin_command(m, q): return
         if not adm and (admin_target(m)[0] or re.search(r"@[A-Za-z0-9_]{4,32}", m.get("text") or "")) and (UNDO_RE.search(_norm(q)) or BAN_RE.search(_norm(q)) or RESTRICT_RE.search(_norm(q)) or DELETE_RE.search(_norm(q))): return  # moderation commands from non-admins are ignored
-        if is_muted(chat):
-            if adm and UNMUTE_RE.search(q.strip()):
-                set_muted(chat, False); return send(chat, ack(chat, "unmute"), mid)
-            return  # muted by an admin: stay quiet
         if adm:
             qn_ = _qn(q)
             if POSTS_OFF_RE.search(qn_): set_setting(chat, "posts", "0"); return send(chat, "تم. أوقفت المنشورات التلقائية في هالمجموعة. لإرجاعها: شغل المنشورات.", mid)
@@ -1476,7 +1472,7 @@ def send_winner_celebration(chat, uid, name, score, total, caption_html, avatar=
     try:
         import celebrate
         if len(caption_html) > 1000: raise ValueError("caption too long")
-        if avatar is None: avatar = _winner_avatar(chat, uid)
+        if avatar is None and not legacy_auto_quiet(chat): avatar = _winner_avatar(chat, uid)
         gender = gender_of({"id": uid, "first_name": name}, "")
         title = "مبروك الفائزة" if gender == "f" else "مبروك الفائز"
         sub = "%d من %d إجابات صحيحة" % (score, total) if total else "فائز المسابقة"
@@ -1776,7 +1772,7 @@ def scheduler_loop():
             now = datetime.datetime.now(GAZA_TZ)
             if QB:
                 for chat in active_groups():
-                    if is_muted(chat): continue
+                    if legacy_auto_quiet(chat): continue
                     if get_setting(chat, "posts", "1") != "0":
                         if now.hour == 8 and now.minute >= 5 and not sched_done(chat, "morning"):
                             try: morning_post(chat)
@@ -1817,7 +1813,7 @@ def maybe_auto_reply(m, text):
     if len(t) < 10 or has_link(m) or is_forward(m) or is_profane(t) or is_rude(t): return
     rp = m.get("reply_to_message")
     if rp and rp.get("from", {}).get("id") != BOT_ID: return  # حوار بين الأعضاء، مش سؤال للمجموعة
-    if is_muted(chat) or not allowed(chat, "autoq", 4, 3600): return
+    if legacy_auto_quiet(chat) or not allowed(chat, "autoq", 4, 3600): return
     u = m.get("from") or {}; uid = u.get("id", 0)
     nm = clean_name(u.get("first_name"))
     g = gender_of({"id": uid, "first_name": nm}, text)
