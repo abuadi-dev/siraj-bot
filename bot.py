@@ -7,6 +7,7 @@ import requests, sys
 from audio_catalog import CATALOG
 from outbound import SendGate
 from round_guard import RoundGuard
+from media_clues import AUDIO as AUDIO_CLUES, PICTURES as PHOTO_CLUES, image_clue
 from duel import Duels
 from question_rotate import Rotation, question_id
 try:
@@ -1308,6 +1309,7 @@ def on_message(m):
             if not activity_allowed(chat, uid, m): return activity_denied(chat, mid)
             if contest_command(m, q, True): return
             if riddle_command(m, q): return
+            if media_clue_command(m, q, started_by_admin=True): return
             if duel_command(m, q, started_by_admin=True): return
             if oneq_command(m, q): return
     if not private and (GAMEREQ_RE.search(_norm(q)) or GAMEREQ_RE.search(q)): return human_send(chat, "المشرف بيفتح المسابقات والأسئلة والفوازير، والكل بقدر يشارك. وإذا بدك نكتة اطلبها مني.", mid)
@@ -1780,6 +1782,51 @@ def quiz_replay_command(m,q):
         lines = [p["question"], "الجواب الصح: " + p["answer"]]
         if p.get("explanation"): lines.append(p["explanation"])
         send(chat, "\n".join(lines), mid)
+    return True
+
+MEDIA_CLUE_DIR = os.path.join(os.path.dirname(__file__), "assets", "clues")
+
+def media_clue_command(m, q, started_by_admin=False):
+    norm = _qn(q).rstrip("؟? .!")
+    if norm not in ("سوال صوره", "سوال صوت", "سوال صوره وصوت"): return False
+    chat, mid = m["chat"]["id"], m["message_id"]
+    if not started_by_admin:
+        activity_denied(chat, mid)
+        return True
+    if chat in CONTESTS or DUELS.active(chat):
+        send(chat, "استنوا لحد ما تخلص الجولة الحالية.", mid)
+        return True
+    if not allowed(chat, "media_clue", 2, 600): return True
+    path = None
+    try:
+        audio = norm == "سوال صوت" or (norm == "سوال صوره وصوت" and random.choice((True,False)))
+        if audio:
+            index = random.randrange(len(AUDIO_CLUES))
+            _, question, options, correct = AUDIO_CLUES[index]
+            sent = upload("sendAudio", "audio", chat, os.path.join(MEDIA_CLUE_DIR, f"tones-{index}.mp3"), mid, caption="اسمعوا المقطع لسؤال الجولة.")
+        else:
+            kind, question, options, correct = random.choice(PHOTO_CLUES)
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
+                path = f.name
+                f.write(image_clue(kind))
+            sent = upload("sendPhoto", "photo", chat, path, mid, caption="شوفوا الصورة لسؤال الجولة.")
+        if not sent.get("ok"):
+            send(chat, "مش قادر أرسل المقطع أو الصورة هسا.", mid)
+            return True
+        order = random.sample(range(4), 4)
+        ci = order.index(correct)
+        result = tg("sendPoll", chat_id=chat, question=question, options=[{"text": options[i]} for i in order],
+                    type="quiz", correct_option_ids=[ci], is_anonymous=False, open_period=30)
+        if result.get("ok"):
+            POLLS[result["result"]["poll"]["id"]] = {"chat": chat, "ci": ci, "first": False, "dq": True, "until": time.monotonic()+40}
+        else:
+            send(chat, "تعذّر إرسال سؤال الجولة.", mid)
+    except (OSError, ValueError):
+        send(chat, "تعذّر تجهيز الجولة هسا.", mid)
+    finally:
+        if path:
+            try: os.unlink(path)
+            except OSError: pass
     return True
 
 def quiz_explanation(question):
@@ -2361,6 +2408,7 @@ HELP_TEXT = ("أنا سراج. هاي أهم خدماتي:\n"
              "- الأخبار: اسألني «شو آخر الأخبار؟».\n"
              "- المشرف بيفتح تحدّي لما يردّ على رسالة لاعب ويكتب «سراج تحدي». القبول للمتحدّى.\n"
              "- باقات الأسئلة: «سراج مسابقة أمثالنا» أو «سراج سؤال مدن فلسطين» أو «سراج مسابقة ديربي الكورة».\n"
+             "- المشرف بيفتح جولة وسائط بـ «سراج سؤال صورة» أو «سراج سؤال صوت».\n"
              "- بعد الجولة، اكتب «سراج إعادة السؤال» للمراجعة بدون نقاط.\n"
              "- اكتب «سراج رتبتي» عشان تعرف نقاطك ولقبك.\n"
              "- اكتب «سراج ترتيب الأسبوع» لأوّل ثلاثة بدوري المسابقات. كل إثنين بنبلّش من الصفر، وبنكرّم بطل الأسبوع الماضي.\n"
