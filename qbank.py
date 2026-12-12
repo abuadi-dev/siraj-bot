@@ -231,7 +231,13 @@ CAT_WORDS = {"دينيه": "دين", "دينية": "دين", "اسلاميه": "
              "عامة": "عامة", "عامه": "عامة", "معلومات": "عامة", "منوعات": "عامة", "منوعه": "عامة",
              "تكنولوجيا": "تكنولوجيا", "تقنية": "تكنولوجيا", "تقنيه": "تكنولوجيا", "برمجة": "تكنولوجيا",
              "فن": "أدب", "ثقافة": "أدب"}
-ALL_Q = QB_DIN + QB_GEO + QB_TAR + QB_SCI + QB_SPORT + QB_MATH + QB_LANG + QB_GEN + QB_TECH + QB_ART
+from extra_questions import EXTRA
+EXPLANATIONS = {}
+for _category, _row, _note in EXTRA:
+    CATS.setdefault(_category, []).append(_row)
+    EXPLANATIONS[_row[0]] = _note
+CAT_WORDS.update({"فلسطين": "فلسطين", "فلسطينية": "فلسطين", "بلدنا": "فلسطين"})
+ALL_Q = [row for rows in CATS.values() for row in rows]
 
 # فزورة: (اللغز، الجواب، مرادفات مقبولة)
 RIDDLES2 = [

@@ -8,6 +8,7 @@ from audio_catalog import CATALOG
 from outbound import SendGate
 from round_guard import RoundGuard
 from duel import Duels
+from question_rotate import Rotation, question_id
 try:
     from zoneinfo import ZoneInfo
     GAZA_TZ = ZoneInfo("Asia/Gaza")
@@ -1478,6 +1479,8 @@ QBANK = [
  ("كم عدد أيام السنة الميلادية العادية؟", ["360", "364", "365", "366"], 2),
 ]
 if QB and QB.ALL_Q: QBANK = QB.ALL_Q
+Q_CATEGORIES = {question_id(row): category for category, rows in QB.CATS.items() for row in rows} if QB else {}
+QUESTION_ROTATION = Rotation(lambda key: uget(key), lambda key, data, ex: uset(key, data, ex=ex))
 CONTEST_ANSWER_SECONDS = 15
 CONTEST_INTERMISSION_SECONDS = 7  # Keep the existing gap after each poll closes.
 CONTESTS = {}   # chat -> dict
@@ -1523,7 +1526,7 @@ def contest_start(chat, mid, n, cat=None):
             if chat in CONTESTS:
                 return send(chat, "هناك مسابقة جارية الآن في هذه المجموعة.", mid)
             bank = QB.CATS.get(cat, QBANK) if (QB and cat) else QBANK
-            qs = random.sample(bank, min(n, len(bank)))
+            qs = QUESTION_ROTATION.choose(chat, bank, n, None if cat else Q_CATEGORIES)
             CONTESTS[chat] = {"scores": {}, "names": {}, "fast": {}, "stop": False, "total": len(qs)}
             created = True
         title = ("مسابقة %s" % cat) if cat else "مسابقة منوعات"
@@ -1745,7 +1748,7 @@ def duel_command(m, q, started_by_admin=False):
     if chat in CONTESTS:
         send(chat, "في مسابقة شغّالة هسا. جرّب بعد ما تخلص.", mid)
         return True
-    questions = random.sample(QBANK, 5)
+    questions = QUESTION_ROTATION.choose(chat, QBANK, 5, categories=Q_CATEGORIES)
     names = (clean_full_name(source), clean_full_name(target))
     m_ = DUELS.invite(chat, (uid, other), names, questions)
     if not m_:
@@ -1825,7 +1828,7 @@ def oneq_command(m, q):
         send(chat, "كثرت الأسئلة بوقت قصير. استنوا شوي وارجعوا.", mid); return True
     cat = contest_cat(qn)
     bank = QB.CATS.get(cat, QB.ALL_Q) if cat else QB.ALL_Q
-    q2, opts, ci = random.choice(bank)
+    (q2, opts, ci), = QUESTION_ROTATION.choose(chat, bank, categories=None if cat else Q_CATEGORIES)
     order = list(range(4)); random.shuffle(order)
     o2 = [opts[k] for k in order]; ci2 = order.index(ci)
     r = tg("sendPoll", chat_id=chat, question="سؤال سريع: " + q2, options=[{"text": option} for option in o2], type="quiz",
@@ -2069,7 +2072,7 @@ def morning_post(chat):
     second = QB.HADITH[doy % len(QB.HADITH)] if doy % 2 == 0 else QB.MORNING_DUA[doy % len(QB.MORNING_DUA)]
     send(chat, "\n".join(["صباح الخير يا أهل المجموعة.", "", QB.AYAT[doy % len(QB.AYAT)], second, "",
                           "سؤال اليوم: أول إجابة صحيحة تأخذ نقطة وتُذكر في منشور المساء."]))
-    q2, opts, ci = random.choice(QB.ALL_Q)
+    (q2, opts, ci), = QUESTION_ROTATION.choose(chat, QB.ALL_Q, categories=Q_CATEGORIES)
     order = list(range(4)); random.shuffle(order)
     o2 = [opts[k] for k in order]; ci2 = order.index(ci)
     r = tg("sendPoll", chat_id=chat, question="سؤال اليوم: " + q2, options=[{"text": option} for option in o2], type="quiz",
