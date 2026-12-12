@@ -1300,6 +1300,7 @@ def on_message(m):
     if not private and avatar_optin_command(m, q): return
     if not private and weekly_league_command(m, q): return
     if not private and player_rank_command(m, q): return
+    if not private and quiz_replay_command(m, q): return
     if not private:
         qs = _qn(q)
         launches = activity_request(qs)
@@ -1590,6 +1591,7 @@ def contest_start(chat, mid, n, cat=None):
 def contest_run(chat, qs, thread_id=None, slot=None):
     TLS.thread = thread_id
     poll_id = None
+    last_closed = None
     try:
         time.sleep(4)
         for i, (q, opts, ci) in enumerate(qs):
@@ -1610,6 +1612,8 @@ def contest_run(chat, qs, thread_id=None, slot=None):
             with CONTEST_LOCK:
                 POLLS.pop(poll_id, None)
             poll_id = None
+            if not CONTESTS.get(chat, {}).get("stop"): last_closed = (q, opts, ci)
+        if last_closed: remember_last_closed(chat, last_closed)
         finish_contest(chat)
     except Exception as e: print("contest err", repr(e))
     finally:
@@ -1752,6 +1756,31 @@ def on_poll_answer(pa):
         c["scores"][uid] = c["scores"].get(uid, 0) + pts
         c["names"][uid] = nm
     add_points(chat, uid, nm, pts)
+
+REPLAY_TTL_SECONDS = 86400
+
+def remember_last_closed(chat, row):
+    question, opts, correct = row
+    explanation = QB.EXPLANATIONS.get(question) if QB else None
+    payload = {"question": question, "answer": opts[correct], "explanation": explanation}
+    uset(f"siraj:quiz:replay:{chat}", json.dumps(payload, ensure_ascii=False), ex=REPLAY_TTL_SECONDS)
+
+def quiz_replay_command(m,q):
+    if _qn(q).rstrip("؟? .!") not in ("اعاده السوال", "ارجع السوال", "اشرح السوال"): return False
+    chat, mid = m["chat"]["id"], m["message_id"]
+    if not allowed(chat, "quiz_replay", 5): return True
+    if chat in CONTESTS or DUELS.active(chat):
+        send(chat, "استنّى لحد ما تخلص الجولة، وبعدها منراجع السؤال.", mid)
+        return True
+    try: p = json.loads(uget(f"siraj:quiz:replay:{chat}") or "{}")
+    except (TypeError, ValueError): p = {}
+    if not p.get("question"):
+        send(chat, "ما في سؤال من مسابقة خلصت خلال آخر يوم للمراجعة.", mid)
+    else:
+        lines = [p["question"], "الجواب الصح: " + p["answer"]]
+        if p.get("explanation"): lines.append(p["explanation"])
+        send(chat, "\n".join(lines), mid)
+    return True
 
 def quiz_explanation(question):
     note = QB.EXPLANATIONS.get(question) if QB else None
@@ -2332,6 +2361,7 @@ HELP_TEXT = ("أنا سراج. هاي أهم خدماتي:\n"
              "- الأخبار: اسألني «شو آخر الأخبار؟».\n"
              "- المشرف بيفتح تحدّي لما يردّ على رسالة لاعب ويكتب «سراج تحدي». القبول للمتحدّى.\n"
              "- باقات الأسئلة: «سراج مسابقة أمثالنا» أو «سراج سؤال مدن فلسطين» أو «سراج مسابقة ديربي الكورة».\n"
+             "- بعد الجولة، اكتب «سراج إعادة السؤال» للمراجعة بدون نقاط.\n"
              "- اكتب «سراج رتبتي» عشان تعرف نقاطك ولقبك.\n"
              "- اكتب «سراج ترتيب الأسبوع» لأوّل ثلاثة بدوري المسابقات. كل إثنين بنبلّش من الصفر، وبنكرّم بطل الأسبوع الماضي.\n"
              "- المشرف يتحكم بالمنشورات التلقائية بـ «وقف المنشورات» و«شغل المنشورات»، وبالنكز بـ «وقف النكز» و«شغل النكز».")
