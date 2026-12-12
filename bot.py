@@ -1136,6 +1136,40 @@ def audio_request(q):
     return title, _qn(match["kind"]) in ("انشوده", "نشيد", "اناشيد", "الاناشيد", "nasheed")
 
 
+GREETINGS = ("هيني معك، احكي.", "يا هلا، شو عندك؟", "معك، تفضّل.", "هلا والله، قول.", "سامعك، شو في؟")
+GREETED_LAST = {}
+
+def bare_name_greeting(chat):
+    with LOCK:
+        last = GREETED_LAST.get(chat)
+        pick = random.choice([line for line in GREETINGS if line != last])
+        if len(GREETED_LAST) > 600: GREETED_LAST.clear()
+        GREETED_LAST[chat] = pick
+        return pick
+
+ACTIVITY_ADMIN = {}
+
+def activity_allowed(chat, uid, m=None):
+    if m and (m.get("sender_chat") or {}).get("id") == chat:
+        return True  # authenticated Telegram anonymous group administrator
+    if not uid: return False
+    hit = ACTIVITY_ADMIN.get((chat, uid))
+    if hit and time.time() - hit[0] < 30: return hit[1]
+    r = tg("getChatMember", chat_id=chat, user_id=uid)
+    ok = bool(r.get("ok") and (r.get("result") or {}).get("status") in ("creator", "administrator"))
+    if r.get("ok"):
+        if len(ACTIVITY_ADMIN) > 2000: ACTIVITY_ADMIN.clear()
+        ACTIVITY_ADMIN[(chat, uid)] = (time.time(), ok)
+    return ok
+
+ACTIVITY_RE = re.compile(r"^(?:(?:بدي|بدنا|اعمل|بلش|ابد[اأ]|وقف|اوقف|الغ[ىي]?|هات|اعطيني|اعطينا)\s+)?(?:مسابقه|سوال|فزوره|لغز|حزوره|تحدي)(?:[\s؟?!.,،]|$)")
+
+def activity_request(q):
+    return bool(ACTIVITY_RE.search(q))
+
+def activity_denied(chat, mid):
+    return send(chat, "بدء الأسئلة والفوازير للمشرفين. بتقدر تجاوب وتشارك بأي جولة شغّالة.", mid)
+
 def on_message(m):
     chat = m["chat"]["id"]; mid = m["message_id"]
     if OWNER_ID and m.get("from", {}).get("id") == OWNER_ID and m["chat"]["type"] == "private" and (m.get("text") or "").strip().lower() == "diag":
@@ -1161,12 +1195,11 @@ def on_message(m):
     text = m.get("text") or m.get("caption") or ""
     if not text: return
     if m["chat"]["type"] in ("group", "supergroup") and check_open_answer(m): return
-    if not addressed(m):
-        try: maybe_auto_reply(m, text)
-        except Exception as e: print("autoq err", repr(e))
-        return
+    if not addressed(m): return
     if not allowed(chat, "msg", 300, 300): return  # anti-abuse ceiling only, never blocks normal chat
     q = strip_name(text)
+    if not q and any(w.lower() in text.lower() for w in NAME_WORDS + ["@" + BOT_USERNAME]):
+        return send(chat, bare_name_greeting(chat), mid)
     uid = m.get("from", {}).get("id", 0)
     adm = m["chat"]["type"] in ("group", "supergroup") and is_admin(chat, uid, m)
     if m["chat"]["type"] in ("group", "supergroup"):
@@ -1218,10 +1251,15 @@ def on_message(m):
     if not private and avatar_optin_command(m, q): return
     if not private and weekly_league_command(m, q): return
     if not private and player_rank_command(m, q): return
-    if not private and contest_command(m, q, adm): return
-    if not private and riddle_command(m, q): return
-    if not private and oneq_command(m, q): return
-    if not private and (GAMEREQ_RE.search(_norm(q)) or GAMEREQ_RE.search(q)): return human_send(chat, "عندي مسابقات وأسئلة وفوازير ونكت. اكتب: مسابقة 10 (للمشرف)، أو سؤال، أو فزورة، أو نكتة.", mid)
+    if not private:
+        qs = _qn(q)
+        launches = activity_request(qs)
+        if launches:
+            if not activity_allowed(chat, uid, m): return activity_denied(chat, mid)
+            if contest_command(m, q, True): return
+            if riddle_command(m, q): return
+            if oneq_command(m, q): return
+    if not private and (GAMEREQ_RE.search(_norm(q)) or GAMEREQ_RE.search(q)): return human_send(chat, "المشرف بيفتح المسابقات والأسئلة والفوازير، والكل بقدر يشارك. وإذا بدك نكتة اطلبها مني.", mid)
     if urls:
         if member_count(chat) > 20: return  # video downloads only in groups of 20 members or fewer
         return do_video(chat, urls[0], mid)
@@ -2116,8 +2154,8 @@ NUDGE_ON_RE = re.compile(r"(شغل|فعل|رجع|ارجع).*(نكز|المنكز
 HELP_RE = re.compile(r"(?<![\u0621-\u064A])(اوامر|الاوامر|الأوامر|شو بتعمل|شو بتعرف تعمل|مميزات|خدماتك)(?![\u0621-\u064A])")
 HELP_TEXT = ("أنا سراج. هاي أهم خدماتي:\n"
              "- المسابقات: «مسابقة 10» للمشرفين، ومع فئة مثل «مسابقة دينية 8». أسرع إجابة صحيحة بكل سؤال نقطتين.\n"
-             "- سؤال سريع: اكتب «سؤال» للجميع، وأول إجابة صحيحة تُعلن فوراً.\n"
-             "- فزورة: اكتب «فزورة» وأول جواب صحيح بيكسب نقطة.\n"
+             "- سؤال سريع: المشرف بيكتب «سراج سؤال»، والكل بقدر يجاوب.\n"
+             "- فزورة: المشرف بيفتحها بـ «سراج فزورة»، وأول جواب صحيح بيكسب نقطة.\n"
              "- نكتة: اكتب «نكتة» وبسمعك واحدة.\n"
              "- الأغاني والأناشيد: اكتب «الأغاني المتاحة» أو «الأناشيد المتاحة». الملفات المتاحة بتوصلك صوت داخل تلغرام (بالخاص أو بمجموعة فيها 50 عضو أو أقل).\n"
              "- التصاميم: اكتب «بطاقة» مع كلماتك، أو اطلب «تصميم بوستر» واذكر فكرته.\n"

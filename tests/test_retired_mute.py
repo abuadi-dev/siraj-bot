@@ -14,7 +14,7 @@ def message(chat, text):
 class RetiredMute(unittest.TestCase):
     def test_both_groups_can_use_quiz_and_mute_command_never_mutates(self):
         with patch.multiple(bot, remember_all=lambda *a: None, count_msg=lambda *a: None,
-                            moderate=lambda *a: False, allowed=lambda *a: True, admin_command=lambda *a: False), \
+                            moderate=lambda *a: False, allowed=lambda *a: True, admin_command=lambda *a: False, activity_allowed=lambda *a: True), \
                 patch.object(bot, 'uget', side_effect=lambda key: '1' if key == 'siraj:mute:-1' else None), \
                 patch.object(bot, 'uset') as write, patch.object(bot, 'LEGACY_AUTO_QUIET', {}), \
                 patch.object(bot, 'tg', return_value={'ok': True, 'result': {'poll': {'id': 'offline'}}}) as telegram:

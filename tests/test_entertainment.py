@@ -114,15 +114,16 @@ class Entertainment(unittest.TestCase):
     def test_joke_riddle_question_and_permissions(self):
         bot.on_message(msg("سراج احكيلي نكتة"))
         self.assertIn(bot.tg.call_args.kwargs["text"], bot.QB.JOKES)
-        with patch.object(bot.threading, "Thread"):
+        with patch.object(bot.threading, "Thread"), patch.object(bot, "activity_allowed", return_value=True):
             bot.on_message(msg("سراج فزورة"))
             self.assertTrue(bot.tg.call_args.kwargs["text"].startswith("فزورة:"))
-        bot.on_message(msg("سراج سؤال"))
+        with patch.object(bot, "activity_allowed", return_value=True):
+            bot.on_message(msg("سراج سؤال"))
         self.assertIn("offline", bot.POLLS)
-        with patch.object(bot, "is_admin", return_value=False), patch.object(bot, "contest_start") as start:
+        with patch.object(bot, "activity_allowed", return_value=False), patch.object(bot, "contest_start") as start:
             bot.on_message(msg("سراج مسابقة دينية 8"))
             start.assert_not_called()
-        with patch.object(bot, "is_admin", return_value=True), patch.object(bot, "contest_start") as start:
+        with patch.object(bot, "activity_allowed", return_value=True), patch.object(bot, "contest_start") as start:
             bot.on_message(msg("سراج مسابقة دينية 8"))
             start.assert_called_once_with(-91, 12, 8, "دين")
 
