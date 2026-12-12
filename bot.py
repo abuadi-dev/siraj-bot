@@ -1193,6 +1193,7 @@ def on_message(m):
             return send(chat, "طلبات الأغاني والأناشيد بالخاص أو بمجموعة فيها 50 عضو أو أقل.", mid)
         return do_song(chat, title, mid, nasheed)
     if joke_command(m, q): return
+    if not private and avatar_optin_command(m, q): return
     if not private and contest_command(m, q, adm): return
     if not private and riddle_command(m, q): return
     if not private and oneq_command(m, q): return
@@ -1436,6 +1437,67 @@ def contest_run(chat, qs):
     finally:
         with CONTEST_LOCK: CONTESTS.pop(chat, None)
 
+# ---------- animated winner celebration (opt-in avatar, one message, text fallback) ----------
+def _avatar_key(chat): return f"siraj:avatar_ok:{chat}"
+
+def avatar_optin_command(m, q):
+    """Only the user themself can switch their own picture on or off for winner cards."""
+    qn = _qn(q)
+    if not re.search(r"صورتي", qn): return False
+    on = re.search(r"(?:اظهر|ظهر|استخدم|حط|خلي)\w*\s+صورتي", qn) or re.search(r"صورتي\s+(?:بالفوز|بالاحتفال|بالمسابقه|بالمسابقة)", qn)
+    off = re.search(r"(?:لا|ما|الغ|الغي|وقف|اوقف|بلا)\w*\s*(?:\w+\s+)?صورتي", qn)
+    if not (on or off): return False
+    chat = m["chat"]["id"]; uid = (m.get("from") or {}).get("id")
+    if not uid: return False
+    if off:
+        ucmd("HDEL", _avatar_key(chat), uid)
+        send(chat, "تمام، ما رح تظهر صورتك في بطاقة الفوز.", m["message_id"])
+    else:
+        ucmd("HSET", _avatar_key(chat), uid, 1)
+        send(chat, "تمام، إذا فزت بمسابقة رح تظهر صورة حسابك في بطاقة الفوز. لإلغاء ذلك اكتب: سراج لا تظهر صورتي.", m["message_id"])
+    return True
+
+def _winner_avatar(chat, uid):
+    """Profile photo only for users who opted in. Any failure means no picture."""
+    try:
+        if ucmd("HGET", _avatar_key(chat), uid) != "1": return None
+        ph = tg("getUserProfilePhotos", user_id=uid, limit=1)
+        sizes = ((ph.get("result") or {}).get("photos") or [[]])[0]
+        if not sizes: return None
+        pick = min(sizes, key=lambda p: abs(p.get("width", 0) - 160))
+        fp = (tg("getFile", file_id=pick["file_id"]).get("result") or {}).get("file_path")
+        if not fp: return None
+        raw = requests.get(f"https://api.telegram.org/file/bot{TOKEN}/{fp}", timeout=15).content
+        from PIL import Image
+        import io
+        im = Image.open(io.BytesIO(raw)); im.load(); return im
+    except Exception as e:
+        print("avatar skip", type(e).__name__); return None
+
+def send_winner_celebration(chat, uid, name, score, total, caption_html, avatar=None, send_fn=None):
+    """One message: animated card with the full results as caption. Falls back to the plain text message."""
+    path = None
+    try:
+        import celebrate
+        if len(caption_html) > 1000: raise ValueError("caption too long")
+        if avatar is None: avatar = _winner_avatar(chat, uid)
+        gender = gender_of({"id": uid, "first_name": name}, "")
+        title = "مبروك الفائزة" if gender == "f" else "مبروك الفائز"
+        sub = "%d من %d إجابات صحيحة" % (score, total) if total else "فائز المسابقة"
+        gif = celebrate.render_gif(name, title, sub, avatar, _ar, _font, lambda d, t, f: d.textlength(t, font=f))
+        fd, path = tempfile.mkstemp(suffix=".gif"); os.close(fd)
+        with open(path, "wb") as f: f.write(gif)
+        r = (send_fn or upload)("sendAnimation", "animation", chat, path, None, caption=noemo(caption_html), parse_mode="HTML")
+        if r.get("ok"): return r
+        print("celebration rejected", r.get("error_code"))
+    except Exception as e:
+        print("celebration fallback", type(e).__name__)
+    finally:
+        if path:
+            try: os.unlink(path)
+            except Exception: pass
+    return send_html(chat, caption_html)
+
 def finish_contest(chat):
     c = CONTESTS.get(chat) or {}
     sc = sorted(c.get("scores", {}).items(), key=lambda kv: -kv[1])
@@ -1457,7 +1519,7 @@ def finish_contest(chat):
     total = get_points(chat, uid1)
     if total: lines.append("رصيدك الآن %d نقطة في مسابقات المجموعة." % total)
     lines.append("شكراً لكل من شارك. الفعالية القادمة قريباً بإذن الله.")
-    r = send_html(chat, "\n".join(lines))
+    r = send_winner_celebration(chat, uid1, name1, s1, c.get("total", 0), "\n".join(lines))
     try:
         if r.get("ok") and r["result"].get("message_id"):
             tg("pinChatMessage", chat_id=chat, message_id=r["result"]["message_id"], disable_notification=True)

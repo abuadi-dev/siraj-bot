@@ -185,6 +185,50 @@ class Entertainment(unittest.TestCase):
             up.assert_not_called()
             self.assertIn("ما قدرت أولّد الصورة", bot.tg.call_args.kwargs["text"])
 
+    def _finish(self, uploader):
+        bot.CONTESTS[-91] = {"scores": {9: 6, 5: 4}, "names": {9: "عمر", 5: "ليلى"}, "fast": {9: 2}, "stop": False, "total": 8}
+        with patch.object(bot, "upload", side_effect=uploader) as up, patch.object(bot, "ucmd", return_value=None), \
+                patch.object(bot, "add_points"), patch.object(bot, "get_points", return_value=0):
+            bot.finish_contest(-91)
+        bot.CONTESTS.pop(-91, None)
+        return up
+
+    def test_winner_celebration_is_one_animated_message(self):
+        seen = {}
+        def upload(method, field, chat, path, reply, **kw):
+            self.assertEqual((method, field, chat), ("sendAnimation", "animation", -91))
+            with Image.open(path) as im:
+                seen["frames"] = im.n_frames; seen["size"] = im.size
+            seen["bytes"] = os.path.getsize(path); seen["caption"] = kw["caption"]
+            return {"ok": True, "result": {"message_id": 31}}
+        up = self._finish(upload)
+        up.assert_called_once()
+        self.assertGreater(seen["frames"], 10)
+        self.assertLess(seen["bytes"], 3_000_000)
+        self.assertIn("الفائز الأول", seen["caption"])
+        texts = [c.kwargs.get("text", "") for c in bot.tg.call_args_list if c.args and c.args[0] == "sendMessage"]
+        self.assertFalse(any("الفائز الأول" in t for t in texts))
+
+    def test_winner_celebration_falls_back_to_one_text_message(self):
+        self._finish(lambda *a, **k: {"ok": False, "error_code": 400})
+        texts = [c.kwargs["text"] for c in bot.tg.call_args_list if c.args[0] == "sendMessage"]
+        self.assertEqual(sum("الفائز الأول" in t for t in texts), 1)
+
+    def test_avatar_is_opt_in_only(self):
+        with patch.object(bot, "ucmd", return_value=None), patch.object(bot, "tg") as t:
+            self.assertIsNone(bot._winner_avatar(-91, 9))
+            t.assert_not_called()
+        with patch.object(bot, "ucmd", return_value="1"), patch.object(bot, "tg", return_value={"result": {"photos": []}}) as t:
+            self.assertIsNone(bot._winner_avatar(-91, 9))
+            self.assertEqual(t.call_args.args[0], "getUserProfilePhotos")
+
+    def test_avatar_opt_in_commands_only_affect_sender(self):
+        with patch.object(bot, "ucmd") as u:
+            bot.on_message(msg("سراج اظهر صورتي بالفوز"))
+            self.assertEqual(u.call_args.args, ("HSET", "siraj:avatar_ok:-91", 9, 1))
+            bot.on_message(msg("سراج لا تظهر صورتي"))
+            self.assertEqual(u.call_args.args, ("HDEL", "siraj:avatar_ok:-91", 9))
+
 
 if __name__ == "__main__":
     unittest.main()
