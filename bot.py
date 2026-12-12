@@ -1303,6 +1303,9 @@ def on_message(m):
     if not private and player_rank_command(m, q): return
     if not private and quiz_replay_command(m, q): return
     if not private:
+        manages_teams = _qn(q).rstrip("؟? .!") in ("شغل دوري الفرق", "وقف دوري الفرق")
+        if team_command(m, q, admin=manages_teams and activity_allowed(chat, uid, m)): return
+    if not private:
         qs = _qn(q)
         launches = activity_request(qs)
         if launches:
@@ -1758,6 +1761,7 @@ def on_poll_answer(pa):
         c["scores"][uid] = c["scores"].get(uid, 0) + pts
         c["names"][uid] = nm
     add_points(chat, uid, nm, pts)
+    add_team_points(chat, uid, pts)
 
 REPLAY_TTL_SECONDS = 86400
 
@@ -1828,6 +1832,69 @@ def media_clue_command(m, q, started_by_admin=False):
             try: os.unlink(path)
             except OSError: pass
     return True
+
+TEAMS = {"الزيتون": "olive", "البحر": "sea"}
+TEAM_LABEL = {val:key for key,val in TEAMS.items()}
+
+def team_command(m, q, admin=False):
+    norm = _qn(q).rstrip("؟? .!")
+    action = None
+    label = None
+    if norm in ("ترتيب الفرق", "دوري الفرق", "فريقي"):
+        action = norm
+    elif (match := re.fullmatch(r"(?:انضم لفريق|فريق) (الزيتون|البحر)", norm)):
+        action, label = "join", match[1]
+    elif norm == "اترك فريقي":
+        action = "leave"
+    elif norm in ("شغل دوري الفرق", "وقف دوري الفرق"):
+        action = "manage"
+    if not action: return False
+    chat, mid = m["chat"]["id"], m["message_id"]
+    uid = (m.get("from") or {}).get("id")
+    if not allowed(chat,"teams",12): return True
+    if action == "manage":
+        if not admin:
+            activity_denied(chat,mid)
+            return True
+        new = "0" if norm.startswith("وقف") else "1"
+        set_setting(chat,"team_league",new)
+        send(chat,"دوري الفرق تفعّل بهالمجموعة." if new=="1" else "وقّفت دوري الفرق بهالمجموعة.",mid)
+        return True
+    if get_setting(chat,"team_league","0") != "1":
+        send(chat,"دوري الفرق مش مفعّل هون. المشرف بقدر يكتب «سراج شغّل دوري الفرق».",mid)
+        return True
+    key = f"siraj:team:members:{chat}"
+    if action in ("join", "leave", "فريقي") and (not uid or m.get("sender_chat")):
+        send(chat,"اكتب الأمر من حسابك الشخصي.",mid)
+    elif action == "join":
+        if ucmd("HSET",key,uid,TEAMS[label]) is None:
+            send(chat,"ما قدرت أسجّلك هسا؛ جرّب بعد شوي.",mid)
+        else: send(chat,"انضمّيت لفريق «"+label+"». نقاطك الجاية بتحسب إله.",mid)
+    elif action == "leave":
+        if ucmd("HDEL",key,uid) is None: send(chat,"ما قدرت أشيلك من الفريق هسا.",mid)
+        else: send(chat,"طلعت من فريقك. النقاط اللي جمعتها قبله بتضل للفريق.",mid)
+    elif action == "فريقي":
+        team = ucmd("HGET",key,uid)
+        tag = TEAM_LABEL.get(team)
+        send(chat, "فريقك: «"+tag+"»." if tag else "ما إلك فريق هسا. انضم بالكتابة: «سراج فريق الزيتون» أو «سراج فريق البحر».", mid)
+    else:
+        rank = ucmd("HMGET", f"siraj:team:score:{chat}:{week_key()}", "olive", "sea")
+        if rank is None:
+            send(chat,"مش قادر أجيب ترتيب الفرق هسا.",mid)
+        else:
+            send(chat,f"دوري الفرق هالأسبوع:\nالزيتون: {rank[0] or 0} نقطة\nالبحر: {rank[1] or 0} نقطة",mid)
+    return True
+
+TEAM_EXPIRY = set()
+def add_team_points(chat, uid, points):
+    if get_setting(chat,"team_league","0") != "1": return
+    member = ucmd("HGET",f"siraj:team:members:{chat}",uid)
+    if member not in TEAM_LABEL: return
+    key = f"siraj:team:score:{chat}:{week_key()}"
+    if ucmd("HINCRBY",key,member,points) is not None and key not in TEAM_EXPIRY:
+        if ucmd("EXPIRE",key,21*86400) == 1:
+            if len(TEAM_EXPIRY)>500: TEAM_EXPIRY.clear()
+            TEAM_EXPIRY.add(key)
 
 def quiz_explanation(question):
     note = QB.EXPLANATIONS.get(question) if QB else None
@@ -2408,6 +2475,7 @@ HELP_TEXT = ("أنا سراج. هاي أهم خدماتي:\n"
              "- الأخبار: اسألني «شو آخر الأخبار؟».\n"
              "- المشرف بيفتح تحدّي لما يردّ على رسالة لاعب ويكتب «سراج تحدي». القبول للمتحدّى.\n"
              "- باقات الأسئلة: «سراج مسابقة أمثالنا» أو «سراج سؤال مدن فلسطين» أو «سراج مسابقة ديربي الكورة».\n"
+             "- دوري الفرق: المشرف بيفعّله، واللاعب بختار «سراج فريق الزيتون» أو «سراج فريق البحر».\n"
              "- المشرف بيفتح جولة وسائط بـ «سراج سؤال صورة» أو «سراج سؤال صوت».\n"
              "- بعد الجولة، اكتب «سراج إعادة السؤال» للمراجعة بدون نقاط.\n"
              "- اكتب «سراج رتبتي» عشان تعرف نقاطك ولقبك.\n"
