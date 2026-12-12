@@ -1382,7 +1382,7 @@ QBANK = [
  ("كم عدد أيام السنة الميلادية العادية؟", ["360", "364", "365", "366"], 2),
 ]
 if QB and QB.ALL_Q: QBANK = QB.ALL_Q
-CONTEST_ANSWER_SECONDS = 8
+CONTEST_ANSWER_SECONDS = 15
 CONTEST_INTERMISSION_SECONDS = 7  # Keep the existing gap after each poll closes.
 CONTESTS = {}   # chat -> dict
 POLLS = {}      # poll_id -> dict(chat, ci, first, dq, date)
@@ -1415,7 +1415,7 @@ def contest_start(chat, mid, n, cat=None):
         qs = random.sample(bank, min(n, len(bank)))
         CONTESTS[chat] = {"scores": {}, "names": {}, "fast": {}, "stop": False, "total": len(qs)}
     title = ("مسابقة %s" % cat) if cat else "مسابقة منوعات"
-    send(chat, "تبدأ الآن %s من %d أسئلة.\nلكل سؤال %d ثوانٍ، ولكل إجابة صحيحة نقطة، وصاحب أسرع إجابة صحيحة في كل سؤال يأخذ نقطتين.\nبالتوفيق للجميع." % (title, len(qs), CONTEST_ANSWER_SECONDS))
+    send(chat, "تبدأ الآن %s من %d أسئلة.\nلكل سؤال %d ثانية، ولكل إجابة صحيحة نقطة، وصاحب أسرع إجابة صحيحة في كل سؤال يأخذ نقطتين.\nبالتوفيق للجميع." % (title, len(qs), CONTEST_ANSWER_SECONDS))
     threading.Thread(target=contest_run, args=(chat, qs), daemon=False).start()
 
 def contest_run(chat, qs):
