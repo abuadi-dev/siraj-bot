@@ -1551,7 +1551,7 @@ def contest_run(chat, qs, thread_id=None, slot=None):
             order = list(range(4)); random.shuffle(order)
             o2 = [opts[k] for k in order]; ci2 = order.index(ci)
             r = tg("sendPoll", chat_id=chat, question="السؤال %d من %d: %s" % (i + 1, len(qs), q), options=[{"text": option} for option in o2], type="quiz",
-                   correct_option_ids=[ci2], is_anonymous=False, open_period=CONTEST_ANSWER_SECONDS)
+                   correct_option_ids=[ci2], is_anonymous=False, open_period=CONTEST_ANSWER_SECONDS, **quiz_explanation(q))
             if r.get("ok"):
                 poll_id = r["result"]["poll"]["id"]
                 POLLS[poll_id] = {"chat": chat, "ci": ci2, "first": False, "until": time.monotonic() + CONTEST_ANSWER_SECONDS + CONTEST_INTERMISSION_SECONDS}
@@ -1706,6 +1706,10 @@ def on_poll_answer(pa):
         c["names"][uid] = nm
     add_points(chat, uid, nm, pts)
 
+def quiz_explanation(question):
+    note = QB.EXPLANATIONS.get(question) if QB else None
+    return {"explanation": note} if note else {}
+
 def contest_cat(qn):
     if not QB: return None
     for w, c in QB.CAT_WORDS.items():
@@ -1832,7 +1836,7 @@ def oneq_command(m, q):
     order = list(range(4)); random.shuffle(order)
     o2 = [opts[k] for k in order]; ci2 = order.index(ci)
     r = tg("sendPoll", chat_id=chat, question="سؤال سريع: " + q2, options=[{"text": option} for option in o2], type="quiz",
-           correct_option_ids=[ci2], is_anonymous=False, open_period=60)
+           correct_option_ids=[ci2], is_anonymous=False, open_period=60, **quiz_explanation(q2))
     if r.get("ok"):
         POLLS[r["result"]["poll"]["id"]] = {"chat": chat, "ci": ci2, "first": False, "dq": True, "until": time.monotonic() + 75}
     else:
@@ -2076,7 +2080,7 @@ def morning_post(chat):
     order = list(range(4)); random.shuffle(order)
     o2 = [opts[k] for k in order]; ci2 = order.index(ci)
     r = tg("sendPoll", chat_id=chat, question="سؤال اليوم: " + q2, options=[{"text": option} for option in o2], type="quiz",
-           correct_option_ids=[ci2], is_anonymous=False)
+           correct_option_ids=[ci2], is_anonymous=False, **quiz_explanation(q2))
     if r.get("ok"):
         POLLS[r["result"]["poll"]["id"]] = {"chat": chat, "ci": ci2, "first": False, "dq": True, "daily": bool(UP_URL and UP_TOK), "until": time.monotonic() + 2 * 86400}
         uset(f"siraj:daily:poll:{r['result']['poll']['id']}", json.dumps({"chat": chat, "ci": ci2, "dq": True}), ex=2 * 86400)
@@ -2277,6 +2281,7 @@ HELP_TEXT = ("أنا سراج. هاي أهم خدماتي:\n"
              "- القرآن: «بدي سورة الكهف» أو «آية الكرسي» صوت بتلاوة العفاسي.\n"
              "- الأخبار: اسألني «شو آخر الأخبار؟».\n"
              "- المشرف بيفتح تحدّي لما يردّ على رسالة لاعب ويكتب «سراج تحدي». القبول للمتحدّى.\n"
+             "- باقات الأسئلة: «سراج مسابقة أمثالنا» أو «سراج سؤال مدن فلسطين» أو «سراج مسابقة ديربي الكورة».\n"
              "- اكتب «سراج رتبتي» عشان تعرف نقاطك ولقبك.\n"
              "- اكتب «سراج ترتيب الأسبوع» لأوّل ثلاثة بدوري المسابقات. كل إثنين بنبلّش من الصفر، وبنكرّم بطل الأسبوع الماضي.\n"
              "- المشرف يتحكم بالمنشورات التلقائية بـ «وقف المنشورات» و«شغل المنشورات»، وبالنكز بـ «وقف النكز» و«شغل النكز».")

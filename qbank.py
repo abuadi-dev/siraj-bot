@@ -236,7 +236,9 @@ EXPLANATIONS = {}
 for _category, _row, _note in EXTRA:
     CATS.setdefault(_category, []).append(_row)
     EXPLANATIONS[_row[0]] = _note
-CAT_WORDS.update({"فلسطين": "فلسطين", "فلسطينية": "فلسطين", "بلدنا": "فلسطين"})
+CAT_WORDS = {"ديربي الكورة": "ديربي الكورة", "ديربي": "ديربي الكورة", "أمثالنا": "أمثالنا",
+             "أمثال": "أمثالنا", "مدن فلسطين": "فلسطين", "فلسطين": "فلسطين", "فلسطينية": "فلسطين",
+             "بلدنا": "فلسطين", **CAT_WORDS}
 ALL_Q = [row for rows in CATS.values() for row in rows]
 
 # فزورة: (اللغز، الجواب، مرادفات مقبولة)
