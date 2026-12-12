@@ -1504,6 +1504,9 @@ def finish_contest(chat):
     if not sc:
         return send(chat, "انتهت المسابقة. لم تُسجَّل إجابات صحيحة.")
     uid1, s1 = sc[0]
+    fast = c.get("fast", {})
+    def right(u, pts): return max(0, pts - fast.get(u, 0))  # score = points (fastest answer gets 2), so subtract bonuses
+    s1 = right(uid1, s1)
     name1 = c["names"].get(uid1, "مشارك")
     medals = ["الثاني", "الثالث"]
     g = gender_of({"id": uid1, "first_name": name1}, "")
@@ -1513,7 +1516,7 @@ def finish_contest(chat):
     extra = "، منها %d بأسرع إجابة" % c["fast"][uid1] if c.get("fast", {}).get(uid1) else ""
     lines.append("أجاب على %d من %d أسئلة بشكل صحيح%s." % (s1, c.get("total", 0), extra))
     for j, (u, s) in enumerate(sc[1:3]):
-        lines.append("المركز %s: %s بـ %d إجابات صحيحة" % (medals[j], mention(u, c["names"].get(u, "مشارك")), s))
+        lines.append("المركز %s: %s بـ %d إجابات صحيحة" % (medals[j], mention(u, c["names"].get(u, "مشارك")), right(u, s)))
     lines.append("")
     lines.append("ألف مبروك يا %s، فوز مستحق ومنافسة قوية." % hero)
     total = get_points(chat, uid1)

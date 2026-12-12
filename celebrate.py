@@ -103,8 +103,9 @@ def render_gif(name, title, subtitle, avatar, ar, font, text_w):
     ft = font("Amiri-Bold.ttf", 44)
     tt = ar(title)
     dt.text(((S - text_w(d0, tt, ft)) / 2, ytitle), tt, font=ft, fill=GOLD)
-    d0.rounded_rectangle([x0, cy - 10, x1, cy + size + 40], radius=18, outline=GOLD, width=3, fill=(40, 20, 56))
-    d0.rounded_rectangle([x0 + 7, cy - 3, x1 - 7, cy + size + 33], radius=14, outline=(190, 160, 100), width=1)
+    # opaque name plate on the top layer: petals pass behind it, never over the name
+    dt.rounded_rectangle([x0, cy - 10, x1, cy + size + 40], radius=18, outline=GOLD, width=3, fill=(40, 20, 56, 255))
+    dt.rounded_rectangle([x0 + 7, cy - 3, x1 - 7, cy + size + 33], radius=14, outline=(190, 160, 100, 255), width=1)
     nm = ar(name)
     dt.text(((S - text_w(d0, nm, fn)) / 2, cy + 8), nm, font=fn, fill=CREAM)
     fs = font("Amiri-Regular.ttf", 34)
@@ -113,14 +114,6 @@ def render_gif(name, title, subtitle, avatar, ar, font, text_w):
     for f in range(FRAMES):
         t = f / FRAMES
         fr = base.copy().convert("RGBA")
-        # shimmer line sweeps across the name frame
-        sx = x0 - 40 + (box_w + 80) * t
-        sh = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-        ImageDraw.Draw(sh).polygon([(sx, cy - 10), (sx + 26, cy - 10), (sx + 6, cy + size + 40), (sx - 20, cy + size + 40)], fill=(255, 240, 200, 70))
-        mask = Image.new("L", (S, S), 0)
-        ImageDraw.Draw(mask).rounded_rectangle([x0, cy - 10, x1, cy + size + 40], radius=18, fill=255)
-        sh.putalpha(Image.composite(sh.getchannel("A"), Image.new("L", (S, S), 0), mask))
-        fr.alpha_composite(sh)
         for p in parts:
             y = (p["y0"] + S * t * p["lap"]) % (S + 60) - 40
             x = p["x"] + math.sin(2 * math.pi * t * p["lap"] + p["ph"]) * p["sway"]
@@ -135,6 +128,14 @@ def render_gif(name, title, subtitle, avatar, ar, font, text_w):
                 layer.paste(im, (px, py), im)
                 fr.alpha_composite(layer)
         fr.alpha_composite(top)
+        # shimmer line sweeps across the name frame
+        sx = x0 - 40 + (box_w + 80) * t
+        sh = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+        ImageDraw.Draw(sh).polygon([(sx, cy - 10), (sx + 26, cy - 10), (sx + 6, cy + size + 40), (sx - 20, cy + size + 40)], fill=(255, 240, 200, 70))
+        mask = Image.new("L", (S, S), 0)
+        ImageDraw.Draw(mask).rounded_rectangle([x0, cy - 10, x1, cy + size + 40], radius=18, fill=255)
+        sh.putalpha(Image.composite(sh.getchannel("A"), Image.new("L", (S, S), 0), mask))
+        fr.alpha_composite(sh)
         frames.append(fr.convert("RGB"))
     buf = io.BytesIO()
     pal = frames[0].quantize(colors=128, method=Image.Quantize.MEDIANCUT)

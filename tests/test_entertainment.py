@@ -206,6 +206,8 @@ class Entertainment(unittest.TestCase):
         self.assertGreater(seen["frames"], 10)
         self.assertLess(seen["bytes"], 3_000_000)
         self.assertIn("الفائز الأول", seen["caption"])
+        self.assertIn("أجاب على 4 من 8", seen["caption"])  # 6 points incl. 2 fastest-answer bonuses = 4 correct
+        self.assertIn("المركز الثاني", seen["caption"]); self.assertIn("بـ 4 إجابات", seen["caption"])
         texts = [c.kwargs.get("text", "") for c in bot.tg.call_args_list if c.args and c.args[0] == "sendMessage"]
         self.assertFalse(any("الفائز الأول" in t for t in texts))
 
