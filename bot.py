@@ -1216,6 +1216,7 @@ def on_message(m):
         return do_song(chat, title, mid, nasheed)
     if joke_command(m, q): return
     if not private and avatar_optin_command(m, q): return
+    if not private and weekly_league_command(m, q): return
     if not private and contest_command(m, q, adm): return
     if not private and riddle_command(m, q): return
     if not private and oneq_command(m, q): return
@@ -1452,7 +1453,14 @@ def mention(uid, name):
 
 def add_points(chat, uid, name, n=1):
     if name: ucmd("HSET", f"siraj:an:{chat}", uid, name)
-    return ucmd("HINCRBY", f"siraj:pts:{chat}", uid, n)
+    total = ucmd("HINCRBY", f"siraj:pts:{chat}", uid, n)
+    if total is not None:
+        week = week_key()
+        key = f"siraj:league:{chat}:{week}"
+        # Set retention only on initial use per process. EXPIRE does not reset the score.
+        if ucmd("ZINCRBY", key, n, uid) is not None:
+            _league_expire(chat, week, key)
+    return total
 
 def get_points(chat, uid):
     r = ucmd("HGET", f"siraj:pts:{chat}", uid)
@@ -1726,6 +1734,94 @@ def week_key(dt=None):
     iso = dt.isocalendar()
     return "%d-%02d" % (iso[0], iso[1])
 
+LEAGUE_EXPIRY = set()
+LEAGUE_CLOSED = set()
+
+def _league_expire(chat, week, key):
+    pair = (chat, week)
+    if pair not in LEAGUE_EXPIRY and ucmd("EXPIRE", key, 21 * 86400) == 1:
+        if len(LEAGUE_EXPIRY) >= 512: LEAGUE_EXPIRY.clear()
+        LEAGUE_EXPIRY.add(pair)
+
+def weekly_leaders(chat, week):
+    rows = ucmd("ZREVRANGE", f"siraj:league:{chat}:{week}", 0, 2, "WITHSCORES")
+    if rows is None: return None
+    if not rows: return []
+    members = rows[::2]
+    names = ucmd("HMGET", f"siraj:an:{chat}", *members) or [None] * len(members)
+    return [(uid, int(float(score)), name or "مشارك")
+            for uid, score, name in zip(members, rows[1::2], names)]
+
+def _weekly_lines(leaders):
+    place = ("الأول", "الثاني", "الثالث")
+    ranks = {score: next(i for i, row in enumerate(leaders) if row[1] == score)
+             for _, score, _ in leaders}
+    return ["%s: %s، %d نقطة" % (place[ranks[score]], mention(uid, name), score)
+            for uid, score, name in leaders]
+
+def weekly_league_command(m, q):
+    if _qn(q).rstrip("؟? .!") not in ("الدوري الاسبوعي", "ترتيب الاسبوع", "دوري سراج"):
+        return False
+    chat, mid = m["chat"]["id"], m["message_id"]
+    if not allowed(chat, "weekly_league", 4): return True
+    leaders = weekly_leaders(chat, week_key())
+    if leaders is None:
+        send(chat, "مش قادر أجيب ترتيب الأسبوع هسا. جرّب كمان شوي.", mid)
+    elif not leaders:
+        send(chat, "لسّه ما حدا جمع نقاط هالأسبوع. كل إثنين بنبلّش من الصفر.", mid)
+    else:
+        send_html(chat, "دوري سراج هالأسبوع:\n" + "\n".join(_weekly_lines(leaders)), mid)
+    return True
+
+def _champion_card(chat, name, title, subtitle, caption):
+    # Draw the trophy locally. Never fetch or reuse anybody's profile photo here.
+    path = None
+    try:
+        from PIL import Image, ImageDraw
+        import celebrate
+        badge = Image.new("RGB", (120, 120), (44, 27, 71))
+        d = ImageDraw.Draw(badge)
+        gold, shine = (230, 176, 65), (253, 221, 138)
+        d.arc((27, 25, 62, 67), 65, 280, fill=gold, width=5)
+        d.arc((58, 25, 93, 67), 260, 115, fill=gold, width=5)
+        d.rounded_rectangle((43, 25, 77, 64), radius=12, fill=shine)
+        d.rectangle((57, 63, 63, 82), fill=gold)
+        d.rounded_rectangle((43, 80, 77, 88), radius=4, fill=gold)
+        gif = celebrate.render_gif(name[:35], title, subtitle, badge, _ar, _font, lambda d, t, f: d.textlength(t, font=f))
+        with tempfile.NamedTemporaryFile(suffix=".gif", delete=False) as f:
+            path = f.name
+            f.write(gif)
+        r = upload("sendAnimation", "animation", chat, path, None, caption=noemo(caption), parse_mode="HTML")
+        if r.get("ok"): return r
+    except Exception as e:
+        print("league card fallback", type(e).__name__)
+    finally:
+        if path:
+            try: os.unlink(path)
+            except OSError: pass
+    return send_html(chat, caption)
+
+def weekly_champion_post(chat, now):
+    week = week_key(now - datetime.timedelta(days=7))
+    pair = (chat, week)
+    if pair in LEAGUE_CLOSED: return
+    done = f"siraj:league:posted:{chat}:{week}"
+    if uget(done):
+        LEAGUE_CLOSED.add(pair)
+        return
+    leaders = weekly_leaders(chat, week)
+    if leaders is None: return
+    if leaders:
+        _, score, name = leaders[0]
+        tied = len(leaders) > 1 and leaders[1][1] == score
+        title = "أبطال الأسبوع" if tied else "بطل الأسبوع"
+        name = "صدارة مشتركة" if tied else name
+        caption = title + " في دوري سراج:\n" + "\n".join(_weekly_lines(leaders)) + "\nالأسبوع الجديد بلّش من الصفر."
+        if not _champion_card(chat, name, title, f"{score} نقطة", caption).get("ok"): return
+        uset(done, "1", ex=14 * 86400)
+    if len(LEAGUE_CLOSED) >= 512: LEAGUE_CLOSED.clear()
+    LEAGUE_CLOSED.add(pair)
+
 SET_CACHE = {}
 def get_setting(chat, key, default="1"):
     chat = str(chat)
@@ -1761,7 +1857,7 @@ def group_active_today(chat):
 
 SCHED_DONE = set()
 SCHED_WINDOWS = (("morning", 8, 5, 60, None), ("nudge", 13, 0, 60, None),
-                 ("weekly", 17, 0, 60, 4), ("evening", 20, 5, 60, None))
+                 ("weekly", 17, 0, 60, 4), ("champion", 17, 0, 60, 0), ("evening", 20, 5, 60, None))
 
 def sched_key(chat, job):
     return f"siraj:sched:{chat}:{job}"
@@ -1831,8 +1927,7 @@ def weekly_post(chat):
     with PEND_LOCK:
         for uid, n in PENDU.get((int(chat), week), {}).items(): counts[str(uid)] = counts.get(str(uid), 0) + n
     rows = [item for pair in counts.items() for item in pair]
-    pts = ucmd("HGETALL", f"siraj:pts:{chat}") or []
-    if not rows and not pts: return
+    if not rows: return
     an = ucmd("HGETALL", f"siraj:an:{chat}") or []
     names = {an[i]: an[i + 1] for i in range(0, len(an) - 1, 2)}
     medals = ["الأول", "الثاني", "الثالث"]
@@ -1847,12 +1942,7 @@ def weekly_post(chat):
         lines.append("الأكثر تفاعلاً هذا الأسبوع:")
         for j, (u, n) in enumerate(act):
             lines.append("%s: %s بـ %d رسالة" % (medals[j], mention(u, names.get(u, "عضو")), n))
-    tops = sorted(((pts[i], int(pts[i + 1])) for i in range(0, len(pts) - 1, 2)), key=lambda kv: -kv[1])[:3]
-    if tops:
-        if act: lines.append("")
-        lines.append("أعلى نقاط في المسابقات:")
-        for j, (u, n) in enumerate(tops):
-            lines.append("%s: %s بـ %d نقطة" % (medals[j], mention(u, names.get(u, "عضو")), n))
+    lines.extend(["", "لترتيب المسابقات اكتُبوا «سراج ترتيب الأسبوع»."])
     lines += ["", "أسبوع موفق للجميع، واستمروا."]
     send_html(chat, "\n".join(lines))
     sched_mark_done(chat, "weekly")
@@ -1917,7 +2007,7 @@ def scheduler_tick(now, completed):
            and (day, job) not in completed]
     if not due or not QB: return
     SCHED_DONE.intersection_update({x for x in SCHED_DONE if x[2] == day})
-    jobs = {"morning": morning_post, "weekly": weekly_post, "evening": evening_post, "nudge": nudge_lurkers}
+    jobs = {"morning": morning_post, "weekly": weekly_post, "evening": evening_post, "nudge": nudge_lurkers, "champion": lambda chat: weekly_champion_post(chat, now)}
     chats = active_groups()
     if chats is None: return
     for job in due:
@@ -2002,7 +2092,7 @@ HELP_TEXT = ("أنا سراج. هاي أهم خدماتي:\n"
              "- الصور: اكتب «صورة من ذوقك» لصورة جاهزة، أو صف الصورة اللي بدك تولّدها، مثل «صورة غروب على البحر».\n"
              "- القرآن: «بدي سورة الكهف» أو «آية الكرسي» صوت بتلاوة العفاسي.\n"
              "- الأخبار: اسألني «شو آخر الأخبار؟».\n"
-             "- النقاط وترتيب الأسبوع بيتلخص كل جمعة، وفي سؤال يومي الصبح ومنشور مسائي.\n"
+             "- اكتب «سراج ترتيب الأسبوع» لأوّل ثلاثة بدوري المسابقات. كل إثنين بنبلّش من الصفر، وبنكرّم بطل الأسبوع الماضي.\n"
              "- المشرف يتحكم بالمنشورات التلقائية بـ «وقف المنشورات» و«شغل المنشورات»، وبالنكز بـ «وقف النكز» و«شغل النكز».")
 
 # ---------- Siraj Android app endpoint ----------
