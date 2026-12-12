@@ -1,4 +1,4 @@
-import os, re, json, time, random, tempfile, threading, glob, signal, base64
+import os, re, json, time, random, tempfile, threading, glob, signal, base64, hashlib, hmac
 import datetime, html as _html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from concurrent.futures import ThreadPoolExecutor
@@ -6,6 +6,7 @@ from collections import OrderedDict
 import requests, sys
 from audio_catalog import CATALOG
 from outbound import SendGate
+from round_guard import RoundGuard
 from duel import Duels
 try:
     from zoneinfo import ZoneInfo
@@ -1482,6 +1483,7 @@ CONTEST_INTERMISSION_SECONDS = 7  # Keep the existing gap after each poll closes
 CONTESTS = {}   # chat -> dict
 POLLS = {}      # poll_id -> dict(chat, ci, first, dq, date)
 CONTEST_LOCK = threading.Lock()
+ROUND_GUARD = RoundGuard()
 START_RE = re.compile(r"(?<![\u0621-\u064A])مسابق[هة](?![\u0621-\u064A])")
 STOP_RE = re.compile(r"(?:وقف|اوقف|الغ|الغي|انه|انهي|اقفل|كفايه|خلص)\w*")
 
@@ -1510,18 +1512,32 @@ def get_points(chat, uid):
     except Exception: return 0
 
 def contest_start(chat, mid, n, cat=None):
-    with CONTEST_LOCK:
-        if chat in CONTESTS:
-            return send(chat, "هناك مسابقة جارية الآن في هذه المجموعة.", mid)
-        bank = QB.CATS.get(cat, QBANK) if (QB and cat) else QBANK
-        qs = random.sample(bank, min(n, len(bank)))
-        CONTESTS[chat] = {"scores": {}, "names": {}, "fast": {}, "stop": False, "total": len(qs)}
-    title = ("مسابقة %s" % cat) if cat else "مسابقة منوعات"
-    send(chat, "تبدأ الآن %s من %d أسئلة.\nلكل سؤال %d ثانية، ولكل إجابة صحيحة نقطة، وصاحب أسرع إجابة صحيحة في كل سؤال يأخذ نقطتين.\nبالتوفيق للجميع." % (title, len(qs), CONTEST_ANSWER_SECONDS))
-    thread_id = getattr(TLS, "thread", None)
-    threading.Thread(target=contest_run, args=(chat, qs, thread_id), daemon=False).start()
+    slot, reason = ROUND_GUARD.reserve(chat, "contest")
+    if slot is None:
+        return send(chat, "سراج عم يجهّز تحديث، جرّب بعد شوي." if reason == "maintenance"
+                    else "في جولة شغّالة بهالمجموعة هسا.", mid)
+    submitted = False
+    created = False
+    try:
+        with CONTEST_LOCK:
+            if chat in CONTESTS:
+                return send(chat, "هناك مسابقة جارية الآن في هذه المجموعة.", mid)
+            bank = QB.CATS.get(cat, QBANK) if (QB and cat) else QBANK
+            qs = random.sample(bank, min(n, len(bank)))
+            CONTESTS[chat] = {"scores": {}, "names": {}, "fast": {}, "stop": False, "total": len(qs)}
+            created = True
+        title = ("مسابقة %s" % cat) if cat else "مسابقة منوعات"
+        send(chat, "تبدأ الآن %s من %d أسئلة.\nلكل سؤال %d ثانية، ولكل إجابة صحيحة نقطة، وصاحب أسرع إجابة صحيحة في كل سؤال يأخذ نقطتين.\nبالتوفيق للجميع." % (title, len(qs), CONTEST_ANSWER_SECONDS))
+        thread_id = getattr(TLS, "thread", None)
+        threading.Thread(target=contest_run, args=(chat, qs, thread_id, slot), daemon=False).start()
+        submitted = True
+    finally:
+        if not submitted:
+            if created:
+                with CONTEST_LOCK: CONTESTS.pop(chat, None)
+            ROUND_GUARD.done(chat, slot)
 
-def contest_run(chat, qs, thread_id=None):
+def contest_run(chat, qs, thread_id=None, slot=None):
     TLS.thread = thread_id
     poll_id = None
     try:
@@ -1549,6 +1565,7 @@ def contest_run(chat, qs, thread_id=None):
     finally:
         if poll_id is not None: POLLS.pop(poll_id, None)
         with CONTEST_LOCK: CONTESTS.pop(chat, None)
+        if slot is not None: ROUND_GUARD.done(chat, slot)
         TLS.thread = None
 
 # ---------- animated winner celebration (opt-in avatar, one message, text fallback) ----------
@@ -1748,22 +1765,35 @@ def duel_callback(cq):
     if not chat or not uid: return True
     parts = data.split(":")
     match = None
+    slot = None
     reply = "الخيار مش متاح."
     if len(parts) == 3 and parts[1] == "a":
         if chat in CONTESTS:
             reply = "في مسابقة شغالة. جرّب القبول بعد ما تخلص."
         else:
-            match, reply = DUELS.accept(chat, uid, parts[2])
+            slot, reason = ROUND_GUARD.reserve(chat, "duel")
+            if slot is None:
+                reply = "سراج عم يجهّز تحديث، جرّب بعد شوي." if reason == "maintenance" else "في جولة شغّالة هسا."
+            else:
+                match, reply = DUELS.accept(chat, uid, parts[2])
+                if not match:
+                    ROUND_GUARD.done(chat, slot)
+                    slot = None
     elif len(parts) == 5 and parts[1] == "v":
         try: reply = DUELS.answer(chat, uid, parts[2], int(parts[3]), int(parts[4]))
         except ValueError: pass
     tg("answerCallbackQuery", callback_query_id=cq["id"], text=reply)
     if match:
-        threading.Thread(target=duel_run, args=(chat, match, msg.get("message_thread_id")), daemon=False).start()
+        try:
+            threading.Thread(target=duel_run, args=(chat, match, msg.get("message_thread_id"), slot), daemon=False).start()
+        except RuntimeError:
+            DUELS.clear(chat, match)
+            ROUND_GUARD.done(chat, slot)
+            raise
     return True
 
 
-def duel_run(chat, match, thread_id=None):
+def duel_run(chat, match, thread_id=None, slot=None):
     TLS.thread = thread_id
     try:
         for i, (question, options, correct) in enumerate(match.questions):
@@ -1780,6 +1810,7 @@ def duel_run(chat, match, thread_id=None):
         send(chat, f"نتيجة التحدّي: {result}\n{match.names[0]}: {a}/5\n{match.names[1]}: {b}/5")
     finally:
         DUELS.clear(chat, match)
+        if slot is not None: ROUND_GUARD.done(chat, slot)
         TLS.thread = None
 
 ONEQ_RE = re.compile(r"(?<![\u0621-\u064A])(?:س[وؤ]ال|تحدي)(?![\u0621-\u064A])")
@@ -2403,9 +2434,26 @@ def app_tts(text):
     except Exception as e: print("app tts err", repr(e))
     return None
 
+def maintenance_ok(header):
+    # Derive a narrowly scoped operator credential; never send the Telegram token itself.
+    expected = hmac.new(TOKEN.encode(), b"siraj:round-drain:v1", hashlib.sha256).hexdigest()
+    return hmac.compare_digest(header or "", "Bearer " + expected)
+
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
+    def maintenance(self, write=False):
+        if not maintenance_ok(self.headers.get("Authorization")):
+            self.send_response(404); self.end_headers(); return
+        result = ROUND_GUARD.begin_drain() if write else ROUND_GUARD.state()
+        body = json.dumps(result).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
     def do_GET(self):
+        if self.path == "/maintenance/round-drain": return self.maintenance()
         if self.path == "/healthz":
             commit = os.getenv("RENDER_GIT_COMMIT", "")
             body = json.dumps({"ok": True, "commit": commit if re.fullmatch(r"[0-9a-f]{40}", commit) else None}).encode()
@@ -2425,6 +2473,7 @@ class H(BaseHTTPRequestHandler):
         self.send_response(200); self.end_headers(); self.wfile.write(b"ok siraj")
     def do_HEAD(self): self.send_response(200); self.end_headers()
     def do_POST(self):
+        if self.path == "/maintenance/round-drain": return self.maintenance(write=True)
         n = int(self.headers.get("Content-Length", 0))
         if self.path.startswith("/app/") and n > 8000000:
             self.send_response(413); self.end_headers(); return
