@@ -1426,8 +1426,8 @@ def contest_run(chat, qs):
             if not c or c["stop"]: break
             order = list(range(4)); random.shuffle(order)
             o2 = [opts[k] for k in order]; ci2 = order.index(ci)
-            r = tg("sendPoll", chat_id=chat, question="السؤال %d من %d: %s" % (i + 1, len(qs), q), options=o2, type="quiz",
-                   correct_option_id=ci2, is_anonymous=False, open_period=CONTEST_ANSWER_SECONDS)
+            r = tg("sendPoll", chat_id=chat, question="السؤال %d من %d: %s" % (i + 1, len(qs), q), options=[{"text": option} for option in o2], type="quiz",
+                   correct_option_ids=[ci2], is_anonymous=False, open_period=CONTEST_ANSWER_SECONDS)
             if r.get("ok"): POLLS[r["result"]["poll"]["id"]] = {"chat": chat, "ci": ci2, "first": False}
             else:
                 print("poll fail", r.get("description")); send(chat, "تعذر إرسال السؤال. تأكد أن لدي صلاحية إرسال الاستطلاعات."); break
@@ -1589,8 +1589,8 @@ def oneq_command(m, q):
     q2, opts, ci = random.choice(bank)
     order = list(range(4)); random.shuffle(order)
     o2 = [opts[k] for k in order]; ci2 = order.index(ci)
-    r = tg("sendPoll", chat_id=chat, question="سؤال سريع: " + q2, options=o2, type="quiz",
-           correct_option_id=ci2, is_anonymous=False, open_period=60)
+    r = tg("sendPoll", chat_id=chat, question="سؤال سريع: " + q2, options=[{"text": option} for option in o2], type="quiz",
+           correct_option_ids=[ci2], is_anonymous=False, open_period=60)
     if r.get("ok"):
         POLLS[r["result"]["poll"]["id"]] = {"chat": chat, "ci": ci2, "first": False, "dq": True}
     else:
@@ -1683,8 +1683,8 @@ def morning_post(chat):
     q2, opts, ci = random.choice(QB.ALL_Q)
     order = list(range(4)); random.shuffle(order)
     o2 = [opts[k] for k in order]; ci2 = order.index(ci)
-    r = tg("sendPoll", chat_id=chat, question="سؤال اليوم: " + q2, options=o2, type="quiz",
-           correct_option_id=ci2, is_anonymous=False)
+    r = tg("sendPoll", chat_id=chat, question="سؤال اليوم: " + q2, options=[{"text": option} for option in o2], type="quiz",
+           correct_option_ids=[ci2], is_anonymous=False)
     if r.get("ok"):
         POLLS[r["result"]["poll"]["id"]] = {"chat": chat, "ci": ci2, "first": False, "dq": True}
     sched_mark_done(chat, "morning")
