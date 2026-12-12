@@ -1,3 +1,7 @@
+import os
+from unittest.mock import patch
+os.environ.setdefault("BOT_TOKEN", "offline-test")
+import bot
 import unittest
 from duel import Duels
 
@@ -23,3 +27,19 @@ class DuelRules(unittest.TestCase):
         now[0] = 200
         self.assertFalse(game.active(-1))
         self.assertIsNotNone(game.invite(-1,(2,3),('أ','ب'),[1]*5))
+
+    def test_command_defends_admin_boundary_and_accept_defends_target(self):
+        m = {'chat':{'id':-1},'message_id':8,'from':{'id':2,'first_name':'عمر'},
+             'reply_to_message':{'from':{'id':3,'first_name':'ليلى'}}}
+        with patch.object(bot,'DUELS',Duels()), patch.object(bot,'allowed',return_value=True), \
+                patch.object(bot,'send',return_value={'ok':True}) as send, patch.object(bot,'tg') as tg, \
+                patch.object(bot.threading,'Thread') as launch:
+            self.assertTrue(bot.duel_command(m,'تحدي'))
+            self.assertIn('للمشرفين',send.call_args.args[1])
+            self.assertFalse(bot.DUELS.states)
+            self.assertTrue(bot.duel_command(m,'تحدي',started_by_admin=True))
+            token = bot.DUELS.states[-1].token
+            for uid in (99,3):
+                bot.duel_callback({'id':str(uid),'data':'qd:a:'+token,'from':{'id':uid},'message':{'chat':{'id':-1}}})
+                if uid==99: launch.assert_not_called()
+            launch.assert_called_once()

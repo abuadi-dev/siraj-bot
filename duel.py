@@ -13,7 +13,6 @@ class Match:
     questions: list
     expires: float
     started: bool = False
-    issuer: int | None = None
     index: int = -1
     answers: dict = field(default_factory=dict)
     scores: dict = field(default_factory=dict)
@@ -26,13 +25,13 @@ class Duels:
         self.lock = threading.Lock()
         self.states = {}
 
-    def invite(self, chat, players, names, questions, issuer=None):
+    def invite(self, chat, players, names, questions):
         with self.lock:
             now = self.now()
             for key in [key for key, val in self.states.items() if val.expires <= now]:
                 self.states.pop(key, None)
             if chat in self.states or len(self.states) >= 64: return None
-            match = Match(token_hex(6), players, names, questions, now + 180, issuer=issuer, scores={uid: 0 for uid in players})
+            match = Match(token_hex(6), players, names, questions, now + 180, scores={uid: 0 for uid in players})
             self.states[chat] = match
             return match
 
