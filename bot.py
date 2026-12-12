@@ -1382,6 +1382,8 @@ QBANK = [
  ("كم عدد أيام السنة الميلادية العادية؟", ["360", "364", "365", "366"], 2),
 ]
 if QB and QB.ALL_Q: QBANK = QB.ALL_Q
+CONTEST_ANSWER_SECONDS = 8
+CONTEST_INTERMISSION_SECONDS = 7  # Keep the existing gap after each poll closes.
 CONTESTS = {}   # chat -> dict
 POLLS = {}      # poll_id -> dict(chat, ci, first, dq, date)
 CONTEST_LOCK = threading.Lock()
@@ -1413,7 +1415,7 @@ def contest_start(chat, mid, n, cat=None):
         qs = random.sample(bank, min(n, len(bank)))
         CONTESTS[chat] = {"scores": {}, "names": {}, "fast": {}, "stop": False, "total": len(qs)}
     title = ("مسابقة %s" % cat) if cat else "مسابقة منوعات"
-    send(chat, "تبدأ الآن %s من %d أسئلة.\nلكل سؤال 25 ثانية، ولكل إجابة صحيحة نقطة، وصاحب أسرع إجابة صحيحة في كل سؤال يأخذ نقطتين.\nبالتوفيق للجميع." % (title, len(qs)))
+    send(chat, "تبدأ الآن %s من %d أسئلة.\nلكل سؤال %d ثوانٍ، ولكل إجابة صحيحة نقطة، وصاحب أسرع إجابة صحيحة في كل سؤال يأخذ نقطتين.\nبالتوفيق للجميع." % (title, len(qs), CONTEST_ANSWER_SECONDS))
     threading.Thread(target=contest_run, args=(chat, qs), daemon=False).start()
 
 def contest_run(chat, qs):
@@ -1425,11 +1427,11 @@ def contest_run(chat, qs):
             order = list(range(4)); random.shuffle(order)
             o2 = [opts[k] for k in order]; ci2 = order.index(ci)
             r = tg("sendPoll", chat_id=chat, question="السؤال %d من %d: %s" % (i + 1, len(qs), q), options=o2, type="quiz",
-                   correct_option_id=ci2, is_anonymous=False, open_period=25)
+                   correct_option_id=ci2, is_anonymous=False, open_period=CONTEST_ANSWER_SECONDS)
             if r.get("ok"): POLLS[r["result"]["poll"]["id"]] = {"chat": chat, "ci": ci2, "first": False}
             else:
                 print("poll fail", r.get("description")); send(chat, "تعذر إرسال السؤال. تأكد أن لدي صلاحية إرسال الاستطلاعات."); break
-            for _ in range(32):
+            for _ in range(CONTEST_ANSWER_SECONDS + CONTEST_INTERMISSION_SECONDS):
                 time.sleep(1)
                 if CONTESTS.get(chat, {}).get("stop"): break
         finish_contest(chat)
