@@ -1104,8 +1104,23 @@ def audio_request(q):
     return title, _qn(match["kind"]) in ("انشوده", "نشيد", "اناشيد", "الاناشيد", "nasheed")
 
 
+# Temporary incident diagnostics: classifications and outcome only, no message text or names.
+QUIZ_TRACE_UNTIL = datetime.datetime(2026, 12, 13, 4, tzinfo=datetime.timezone.utc).timestamp()
+
+def _quiz_trace(m, stage, **fields):
+    if datetime.datetime.now(datetime.timezone.utc).timestamp() >= QUIZ_TRACE_UNTIL: return
+    chat = m.get("chat") or {}
+    if chat.get("type") not in ("group", "supergroup"): return
+    text = m.get("text") or m.get("caption") or ""
+    q = _qn(strip_name(text))
+    kind = "contest" if START_RE.search(q) else "quick" if ONEQ_RE.search(q) else None
+    if not kind: return
+    print("quiz_route", chat["id"], m.get("message_id"), kind, stage,
+          " ".join(f"{k}={v}" for k, v in fields.items()))
+
 def on_message(m):
     chat = m["chat"]["id"]; mid = m["message_id"]
+    _quiz_trace(m, "received", topic=bool(m.get("is_topic_message")))
     if OWNER_ID and m.get("from", {}).get("id") == OWNER_ID and m["chat"]["type"] == "private" and (m.get("text") or "").strip().lower() == "diag":
         w = tg("getWebhookInfo").get("result", {}); w.pop("url", None)
         return send(chat, json.dumps(w, ensure_ascii=False)[:3500])
@@ -1125,15 +1140,22 @@ def on_message(m):
         except Exception as e: print("count err", e)
     if m["chat"]["type"] in ("group", "supergroup"):
         if any(u.get("id") == BOT_ID for u in m.get("new_chat_members", [])): return intro(chat)
-        if moderate(m): return
+        if moderate(m):
+            _quiz_trace(m, "moderated")
+            return
     text = m.get("text") or m.get("caption") or ""
     if not text: return
-    if m["chat"]["type"] in ("group", "supergroup") and check_open_answer(m): return
+    if m["chat"]["type"] in ("group", "supergroup") and check_open_answer(m):
+        _quiz_trace(m, "riddle_answer")
+        return
     if not addressed(m):
+        _quiz_trace(m, "not_addressed")
         try: maybe_auto_reply(m, text)
         except Exception as e: print("autoq err", repr(e))
         return
-    if not allowed(chat, "msg", 300, 300): return  # anti-abuse ceiling only, never blocks normal chat
+    if not allowed(chat, "msg", 300, 300):
+        _quiz_trace(m, "rate_limited")
+        return
     q = strip_name(text)
     uid = m.get("from", {}).get("id", 0)
     adm = m["chat"]["type"] in ("group", "supergroup") and is_admin(chat, uid, m)
@@ -1145,6 +1167,7 @@ def on_message(m):
         if is_muted(chat):
             if adm and UNMUTE_RE.search(q.strip()):
                 set_muted(chat, False); return send(chat, ack(chat, "unmute"), mid)
+            _quiz_trace(m, "muted", admin=adm)
             return  # muted by an admin: stay quiet
         if adm:
             qn_ = _qn(q)
@@ -1188,9 +1211,12 @@ def on_message(m):
         return do_song(chat, title, mid, nasheed)
     if joke_command(m, q): return
     if not private and avatar_optin_command(m, q): return
-    if not private and contest_command(m, q, adm): return
+    if not private and contest_command(m, q, adm):
+        _quiz_trace(m, "contest_handler", admin=adm)
+        return
     if not private and riddle_command(m, q): return
     if not private and oneq_command(m, q): return
+    _quiz_trace(m, "no_quiz_handler", active_contest=bool(chat in CONTESTS), bank=bool(QB))
     if not private and (GAMEREQ_RE.search(_norm(q)) or GAMEREQ_RE.search(q)): return human_send(chat, "عندي مسابقات وأسئلة وفوازير ونكت. اكتب: مسابقة 10 (للمشرف)، أو سؤال، أو فزورة، أو نكتة.", mid)
     if urls:
         if member_count(chat) > 20: return  # video downloads only in groups of 20 members or fewer
@@ -1577,14 +1603,18 @@ def oneq_command(m, q):
     if not ONEQ_RE.search(qn): return False
     if chat in CONTESTS: return False
     if not allowed(chat, "oneq", 4):
+        _quiz_trace(m, "quick_rate_limited")
         send(chat, "كثرت الأسئلة بوقت قصير. استنوا شوي وارجعوا.", mid); return True
     cat = contest_cat(qn)
     bank = QB.CATS.get(cat, QB.ALL_Q) if cat else QB.ALL_Q
     q2, opts, ci = random.choice(bank)
     order = list(range(4)); random.shuffle(order)
     o2 = [opts[k] for k in order]; ci2 = order.index(ci)
+    _quiz_trace(m, "quick_poll_start")
     r = tg("sendPoll", chat_id=chat, question="سؤال سريع: " + q2, options=[{"text": option} for option in o2], type="quiz",
            correct_option_ids=[ci2], is_anonymous=False, open_period=60)
+    _quiz_trace(m, "quick_poll_result", ok=bool(r.get("ok")), code=r.get("error_code"),
+                output=(r.get("result") or {}).get("message_id"))
     if r.get("ok"):
         POLLS[r["result"]["poll"]["id"]] = {"chat": chat, "ci": ci2, "first": False, "dq": True}
     else:
