@@ -318,19 +318,13 @@ def send(chat, text, reply_to=None, markup=None):
     if markup: kw["reply_markup"] = markup
     return tg("sendMessage", **kw)
 
+HUMAN_REPLY_DELAY_SECONDS = 2
+
 def human_send(chat, text, mid):
-    """AI/text replies: show 'typing' and wait a fixed human-like ~4s."""
+    """Show typing and wait two seconds before an already-composed text reply."""
     try: tg("sendChatAction", chat_id=chat, action="typing")
     except Exception: pass
-    d = 4.0
-    t0 = time.time()
-    while True:
-        left = d - (time.time() - t0)
-        if left <= 0: break
-        time.sleep(min(4.0, left))
-        if time.time() - t0 < d:
-            try: tg("sendChatAction", chat_id=chat, action="typing")
-            except Exception: pass
+    time.sleep(HUMAN_REPLY_DELAY_SECONDS)
     return send(chat, text, mid)
 
 def upload(method, field, chat, path, reply_to=None, **extra):
