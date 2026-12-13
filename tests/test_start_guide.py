@@ -40,3 +40,14 @@ class StartGuide(unittest.TestCase):
             with patch.object(bot,'duel_callback',return_value=True) as duel:
                 bot.on_callback({'id':'x','data':'qd:a:test'})
                 duel.assert_called_once()
+
+    def test_setup_only_explains_permissions_and_preserves_plain_add_link(self):
+        text, rows = start_guide.page('setup','SERAG2029_BOT')
+        self.assertIn('لازم تكون عندك صلاحية تعيين مشرف',text)
+        self.assertIn('ما تعطيه صلاحية إضافة مشرفين',text)
+        self.assertEqual(rows[0][0]['url'],'https://t.me/SERAG2029_BOT?startgroup=true')
+        self.assertNotIn('&admin=',rows[0][0]['url'])
+        with patch.object(bot,'tg',return_value={'ok':True}) as tg:
+            user={'id':2}
+            bot.guide_callback({'id':'c1','data':'guide:setup','from':user,'message':{'message_id':1,'date':1,'chat':{'id':2,'type':'private'}}})
+            self.assertEqual([c.args[0] for c in tg.call_args_list],['answerCallbackQuery','editMessageText'])
