@@ -7,6 +7,7 @@ import requests, sys
 from audio_catalog import CATALOG
 from outbound import SendGate
 from round_guard import RoundGuard
+import start_guide
 from media_clues import AUDIO as AUDIO_CLUES, PICTURES as PHOTO_CLUES, image_clue
 from duel import Duels
 from question_rotate import Rotation, question_id
@@ -825,6 +826,7 @@ def kb(rows):
     return {"inline_keyboard": [[dict(b, text=noemo(b["text"])) for b in r] for r in rows]}
 
 def on_callback(cq):
+    if guide_callback(cq): return
     if duel_callback(cq): return
     tg("answerCallbackQuery", callback_query_id=cq["id"])
 
@@ -847,8 +849,31 @@ def addressed(m):
 SEEN = set()
 WELCOME = "أهلاً بك، أنا سراج. أضفني إلى مجموعتك وارفعني مشرفاً مع صلاحية حذف الرسائل، وناديني باسمي متى احتجت."
 
-def welcome(chat):
-    send(chat, WELCOME, markup=kb([[{"text": "أضفني إلى مجموعتك", "url": f"https://t.me/{BOT_USERNAME}?startgroup=true"}]]))
+def welcome(chat, sender=None):
+    text, rows = start_guide.page("home", BOT_USERNAME, owner=bool(OWNER_ID and sender == chat == OWNER_ID))
+    return send(chat, text, markup=kb(rows))
+
+def guide_callback(cq):
+    data = cq.get("data") or ""
+    if not isinstance(data, str) or not data.startswith(start_guide.PREFIX): return False
+    callback_id = cq.get("id")
+    if not callback_id: return True
+    msg = cq.get("message") or {}
+    chat = msg.get("chat") or {}
+    uid = (cq.get("from") or {}).get("id")
+    mid, cid = msg.get("message_id"), chat.get("id")
+    if chat.get("type") != "private" or not uid or uid != cid or not mid or msg.get("date") == 0:
+        tg("answerCallbackQuery", callback_query_id=callback_id, text="افتح دليل سراج بالخاص.")
+        return True
+    key = data[len(start_guide.PREFIX):]
+    view = start_guide.page(key, BOT_USERNAME, owner=bool(OWNER_ID and uid == OWNER_ID))
+    if view is None:
+        tg("answerCallbackQuery", callback_query_id=callback_id, text="هاد القسم مش متاح.")
+        return True
+    tg("answerCallbackQuery", callback_query_id=callback_id)
+    text, rows = view
+    tg("editMessageText", chat_id=cid, message_id=mid, text=text, reply_markup=kb(rows))
+    return True
 
 # ---------- gender hints (Telegram has no gender field) ----------
 GENDER = {}   # user_id -> "f" / "m" (from self-reference); in memory, resets on restart
@@ -1279,7 +1304,7 @@ def on_message(m):
     urls = [u for u in URL_RE.findall(text) if any(s in u for s in VID_SITES)]
     private = m["chat"]["type"] == "private"
     if private and q.startswith("/start"):
-        welcome(chat)
+        welcome(chat, uid)
         return
     if DEV_RE.search(_norm(q)) or DEV_RE.search(q): return human_send(chat, DEV_REPLY, mid)
     if HELP_RE.search(_qn(q)): return send(chat, HELP_TEXT, mid)
