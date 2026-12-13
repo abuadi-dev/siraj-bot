@@ -826,6 +826,7 @@ def kb(rows):
     return {"inline_keyboard": [[dict(b, text=noemo(b["text"])) for b in r] for r in rows]}
 
 def on_callback(cq):
+    if sub_callback(cq): return
     if guide_callback(cq): return
     if duel_callback(cq): return
     tg("answerCallbackQuery", callback_query_id=cq["id"])
@@ -849,9 +850,71 @@ def addressed(m):
 SEEN = set()
 WELCOME = "أهلاً بك، أنا سراج. أضفني إلى مجموعتك وارفعني مشرفاً مع صلاحية حذف الرسائل، وناديني باسمي متى احتجت."
 
+CHANNEL = os.environ.get("SIRAJ_CHANNEL", "SERAG2029").lstrip("@")
+SUB_PREFIX = "sub:"
+GATE_TEXT = ("أهلين فيك بسراج. عشان تكمل، لازم تشترك أول بقناة تحديثات سراج. "
+             "اضغط «اشترك بالقناة»، وبعد ما تشترك ارجع هون واضغط «أكّد الاشتراك». "
+             "الاشتراك خطوة وحدة بس، وبعدها الدليل بيفتحلك دائمًا.")
+GATE_FAIL = "لسا ما ظهر اشتراكك بالقناة. اشترك وبعدين اضغط «أكّد الاشتراك» مرة تانية."
+GATE_RETRY = "ما قدرت أتحقق من الاشتراك هلأ. جرّب «أكّد الاشتراك» بعد شوي."
+GATE_OK = "تم تأكيد الاشتراك. أهلاً فيك في سراج!"
+def gate_rows():
+    return [[{"text": "اشترك بالقناة", "url": f"https://t.me/{CHANNEL}"}],
+            [{"text": "أكّد الاشتراك", "callback_data": SUB_PREFIX + "confirm"}]]
+def is_known_user(uid):
+    # Written only after a confirmed channel subscription; group profiles use group chat ids, never private ids.
+    try: return ucmd("HEXISTS", f"siraj:pu:{uid}", uid) == 1
+    except Exception as e:
+        print("known-user check err", e)
+        return True  # storage trouble must not lock people out
+def channel_member(uid):
+    # True = confirmed member, False = confirmed non-member, None = Telegram could not verify now.
+    # Reliable only while Siraj is an admin of the channel.
+    try: r = tg("getChatMember", chat_id="@" + CHANNEL, user_id=uid)
+    except Exception as e:
+        print("membership check err", e); return None
+    if not r.get("ok"):
+        print("membership check rejected", r.get("description")); return None
+    res = r.get("result") or {}
+    status = res.get("status")
+    if status in ("member", "administrator", "creator"): return True
+    if status == "restricted": return bool(res.get("is_member"))
+    return False  # left or kicked: a real answer from Telegram, not an outage
+
 def welcome(chat, sender=None):
-    text, rows = start_guide.page("home", BOT_USERNAME, owner=bool(OWNER_ID and sender == chat == OWNER_ID))
+    owner = bool(OWNER_ID and sender == chat == OWNER_ID)
+    if not owner and CHANNEL and not is_known_user(chat):
+        return send(chat, GATE_TEXT, markup=kb(gate_rows()))
+    text, rows = start_guide.page("home", BOT_USERNAME, owner=owner)
     return send(chat, text, markup=kb(rows))
+
+def sub_callback(cq):
+    data = cq.get("data") or ""
+    if not isinstance(data, str) or not data.startswith(SUB_PREFIX): return False
+    callback_id = cq.get("id")
+    if not callback_id: return True
+    msg = cq.get("message") or {}; chat = msg.get("chat") or {}
+    uid = (cq.get("from") or {}).get("id")
+    mid, cid = msg.get("message_id"), chat.get("id")
+    if chat.get("type") != "private" or not uid or uid != cid or not mid or msg.get("date") == 0:
+        tg("answerCallbackQuery", callback_query_id=callback_id, text="افتح سراج بالخاص.")
+        return True
+    if data != SUB_PREFIX + "confirm" or not CHANNEL:
+        tg("answerCallbackQuery", callback_query_id=callback_id)
+        return True
+    member = channel_member(uid)
+    if member is None:
+        tg("answerCallbackQuery", callback_query_id=callback_id, text=GATE_RETRY, show_alert=True)
+        return True
+    if member:
+        try: ucmd("HSET", f"siraj:pu:{uid}", uid, json.dumps({"name": clean_full_name(cq.get("from") or {}), "last": int(time.time())}, ensure_ascii=False))
+        except Exception as e: print("sub record err", e)
+        tg("answerCallbackQuery", callback_query_id=callback_id, text=GATE_OK)
+        text, rows = start_guide.page("home", BOT_USERNAME, owner=False)
+        tg("editMessageText", chat_id=cid, message_id=mid, text=text, reply_markup=kb(rows))
+    else:
+        tg("answerCallbackQuery", callback_query_id=callback_id, text=GATE_FAIL, show_alert=True)
+    return True
 
 def guide_callback(cq):
     data = cq.get("data") or ""
