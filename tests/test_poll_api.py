@@ -27,6 +27,7 @@ class PollAPI(unittest.TestCase):
                     self.assertEqual(kwargs.get("open_period"), period)
                     self.assertNotIn("correct_option_id", kwargs)
                     self.assertEqual(kwargs["type"], "quiz")
+                    if period is not None: self.assertIs(kwargs.get("hide_results_until_closes"), True)
                     self.assertEqual(len(kwargs["correct_option_ids"]), 1)
                     self.assertIn(kwargs["correct_option_ids"][0], range(4))
                     self.assertTrue(all(set(o) == {"text"} and o["text"] for o in kwargs["options"]))
