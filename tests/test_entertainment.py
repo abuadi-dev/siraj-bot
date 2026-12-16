@@ -206,25 +206,28 @@ class Entertainment(unittest.TestCase):
         up.assert_called_once()
         self.assertGreater(seen["frames"], 10)
         self.assertLess(seen["bytes"], 3_000_000)
-        self.assertIn("الفائز الأول", seen["caption"])
-        self.assertIn("أجاب على 4 من 8", seen["caption"])  # 6 points incl. 2 fastest-answer bonuses = 4 correct
-        self.assertIn("المركز الثاني", seen["caption"]); self.assertIn("بـ 3 إجابات", seen["caption"])
+        self.assertIn("المركز الأول", seen["caption"])
+        self.assertIn("4 من 8 صح، سرعة: +2", seen["caption"])  # 6 points incl. 2 fastest-answer bonuses = 4 correct
+        self.assertIn("المركز الثاني", seen["caption"]); self.assertIn("3 من 8 صح، سرعة: +0", seen["caption"])
         texts = [c.kwargs.get("text", "") for c in bot.tg.call_args_list if c.args and c.args[0] == "sendMessage"]
-        self.assertFalse(any("الفائز الأول" in t for t in texts))
+        self.assertFalse(any("المركز الأول" in t for t in texts))
 
     def test_winner_celebration_falls_back_to_one_text_message(self):
         self._finish(lambda *a, **k: {"ok": False, "error_code": 400})
         texts = [c.kwargs["text"] for c in bot.tg.call_args_list if c.args[0] == "sendMessage"]
-        self.assertEqual(sum("الفائز الأول" in t for t in texts), 1)
+        self.assertEqual(sum("المركز الأول" in t for t in texts), 1)
 
-    def test_avatar_default_on_unless_opted_out(self):
+    def test_avatar_requires_group_opt_in_and_falls_back(self):
         with patch.object(bot, "ucmd", return_value="off"), patch.object(bot, "tg") as t:
             self.assertIsNone(bot._winner_avatar(-91, 9))
             t.assert_not_called()
-        with patch.object(bot, "ucmd", return_value=None), patch.object(bot, "tg", return_value={"result": {"photos": []}}) as t:
+        with patch.object(bot, "ucmd", return_value=None), patch.object(bot, "tg") as t:
+            self.assertIsNone(bot._winner_avatar(-91, 9))
+            t.assert_not_called()
+        with patch.object(bot, "ucmd", return_value="podium:on"), patch.object(bot, "tg", return_value={"result": {"photos": []}}) as t:
             self.assertIsNone(bot._winner_avatar(-91, 9))
             self.assertEqual(t.call_args.args[0], "getUserProfilePhotos")
-        with patch.object(bot, "ucmd", return_value=None), patch.object(bot, "tg", side_effect=RuntimeError("x")):
+        with patch.object(bot, "ucmd", return_value="podium:on"), patch.object(bot, "tg", side_effect=RuntimeError("x")):
             self.assertIsNone(bot._winner_avatar(-91, 9))
 
     def test_avatar_opt_out_commands_only_affect_sender(self):
@@ -232,7 +235,15 @@ class Entertainment(unittest.TestCase):
             bot.on_message(msg("سراج لا تظهر صورتي"))
             self.assertEqual(u.call_args.args, ("HSET", "siraj:avatar_ok:-91", 9, "off"))
             bot.on_message(msg("سراج اظهر صورتي بالفوز"))
-            self.assertEqual(u.call_args.args, ("HDEL", "siraj:avatar_ok:-91", 9))
+            self.assertEqual(u.call_args.args, ("HSET", "siraj:avatar_ok:-91", 9, "podium:on"))
+            self.assertTrue(u.call_args.kwargs['checked'])
+
+    def test_group_photo_revoke_can_be_recorded_without_reply_during_quiz(self):
+        with patch.object(bot,'CONTESTS',{-91:{}}), patch.object(bot,'ucmd',return_value=1) as store, \
+                patch.object(bot,'send') as reply:
+            bot.on_message(msg('سراج لا تظهر صورتي'))
+        store.assert_any_call('HSET','siraj:avatar_ok:-91',9,'off',checked=True)
+        reply.assert_not_called()
 
 
 if __name__ == "__main__":

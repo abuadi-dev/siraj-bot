@@ -23,6 +23,8 @@ class MediaClue(unittest.TestCase):
             for name in ('سؤال صورة','سؤال صوت'):
                 self.assertTrue(bot.media_clue_command(m,name,started_by_admin=True))
                 self.assertEqual(tg.call_args.kwargs['open_period'],30)
+                self.assertEqual(tg.call_args.kwargs['type'],'quiz')
+                self.assertNotIn('hide_results_until_closes', tg.call_args.kwargs)
                 self.assertEqual(len(tg.call_args.kwargs['correct_option_ids']),1)
             self.assertEqual(delivery.call_count,2)
             bot.POLLS.pop('media-test',None)
