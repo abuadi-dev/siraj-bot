@@ -255,6 +255,22 @@ CAT_WORDS = {**CAT_WORDS,
     "طب": "طب", "طبية": "طب", "تشريح": "طب", "صحة": "طب", "جسم الإنسان": "طب",
     "جغرافية": "جغرافيا", "حساب ذهني": "رياضيات",
 }
+from quiz_variety import VARIETY
+VARIETY_LEVELS = {}
+VARIETY_CATEGORIES = set()
+for _category, _row, _note, _tier, _source in VARIETY:
+    CATS.setdefault(_category, []).append(_row)
+    EXPLANATIONS[_row[0]] = _note
+    VARIETY_LEVELS[_row[0]] = _tier
+    VARIETY_CATEGORIES.add(_category)
+from quiz_arab_cities import ARAB_CITIES, NON_ARAB_CITY_PROMPTS, city_prompt
+for _pack, _rows in CATS.items():
+    _rows[:] = [r for r in _rows if r[0] not in NON_ARAB_CITY_PROMPTS]
+for _prompt in NON_ARAB_CITY_PROMPTS:
+    EXPLANATIONS.pop(_prompt, None)
+for _cc, _tier, _city, _geoname in ARAB_CITIES:
+    VARIETY_LEVELS[city_prompt(_city)] = _tier
+VARIETY_CATEGORIES.add('مدن')
 ALL_Q = [row for rows in CATS.values() for row in rows]
 
 # فزورة: (اللغز، الجواب، مرادفات مقبولة)

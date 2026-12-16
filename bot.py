@@ -1709,6 +1709,8 @@ QBANK = [
 ]
 if QB and QB.ALL_Q: QBANK = QB.ALL_Q
 Q_CATEGORIES = {question_id(row): category for category, rows in QB.CATS.items() for row in rows} if QB else {}
+Q_VARIETY_LEVELS = {question_id(row): QB.VARIETY_LEVELS[row[0]]
+                    for row in QB.ALL_Q if row[0] in QB.VARIETY_LEVELS} if QB else {}
 QUESTION_ROTATION = Rotation(lambda key: uget(key), lambda key, data, ex: uset(key, data, ex=ex))
 CONTEST_ANSWER_SECONDS = 15
 CONTEST_INTERMISSION_SECONDS = 7  # Keep the existing gap after each poll closes.
@@ -1806,7 +1808,10 @@ def contest_start(chat, mid, n, cat=None):
             if chat in CONTESTS:
                 return send(chat, "هناك مسابقة جارية الآن في هذه المجموعة.", mid)
             bank = QB.CATS.get(cat, QBANK) if (QB and cat) else QBANK
-            qs = QUESTION_ROTATION.choose(chat, bank, n, None if cat else Q_CATEGORIES)
+            if QB and cat in QB.VARIETY_CATEGORIES:
+                qs = QUESTION_ROTATION.choose(chat, bank, n, difficulty=Q_VARIETY_LEVELS)
+            else:
+                qs = QUESTION_ROTATION.choose(chat, bank, n, None if cat else Q_CATEGORIES)
             CONTESTS[chat] = {"scores": {}, "names": {}, "fast": {}, "stop": False, "total": len(qs), "quiet_start": int(time.time())}
             created = True
         title = ("مسابقة %s" % cat) if cat else "مسابقة منوعات"
@@ -2202,7 +2207,7 @@ def contest_command(m, q, adm):
         # Legacy category spelling variants remain valid outside the guide.
         cat = contest_cat(topic)
     if topic and topic not in _CONTEST_TOPICS and topic not in _QUIZ_MIXED and not cat:
-        send(chat, "ما عرفت نوع المسابقة. جرّب: سيارات، مدن، حساب، جغرافيا، عمر، حياة، جماد، أشياء، منازل، رياضة أو طب. أو اكتب «سراج مسابقة» للمنوّعات.", mid)
+        send(chat, "ما عرفت نوع المسابقة. جرّب: سيارات، مدن، حساب، جغرافيا، عمر، حياة، جماد، أشياء، منازل، رياضة أو طب. أو جرّب طعام، طقس، فضاء، تطبيقات، أغاني أو مسلسلات. اكتب «سراج مسابقة» للمنوّعات.", mid)
         return True
     contest_start(chat, mid, n, cat); return True
 
