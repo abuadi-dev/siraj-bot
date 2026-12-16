@@ -130,8 +130,8 @@ class TopicContests(unittest.TestCase):
         from quiz_aliases import TOPIC_ALIASES
         pairs = [(alias, None if pack == 'منوعات' else pack) for pack, words in TOPIC_ALIASES.items()
                  for alias in words.split('|')]
-        self.assertEqual(len(pairs), 240)
-        self.assertEqual(len({bot._qn(term) for term, _ in pairs}), 240)
+        self.assertEqual(len(pairs), 280)
+        self.assertEqual(len({bot._qn(term) for term, _ in pairs}), 280)
         self.assertEqual(set(bot.QB.CATS), {pack for _, pack in pairs if pack})
         self.assertTrue(all(len(bank) >= 20 for bank in bot.QB.CATS.values()))
         with sandbox(), patch.object(bot, 'CONTESTS', {}), patch.object(bot, 'contest_start') as start:
@@ -210,15 +210,15 @@ class TopicContests(unittest.TestCase):
             bot._handle({'message': message('سراج')})
             self.assertEqual(len(messages), 2)  # new calls work after finish, no replay
 
-    def test_adds_exactly_1000_valid_typed_questions(self):
-        self.assertEqual(len(TOPIC_QUESTIONS), 1000)
+    def test_all_retained_typed_questions_are_valid(self):
+        self.assertEqual(len(TOPIC_QUESTIONS), 975)
         categories = Counter(topic for topic, row, note in TOPIC_QUESTIONS)
-        self.assertEqual(categories, {'سيارات':100, 'مدن':100, 'رياضيات':102, 'جغرافيا':100, 'عمر':100,
+        self.assertEqual(categories, {'سيارات':100, 'مدن':75, 'رياضيات':102, 'جغرافيا':100, 'عمر':100,
                                       'حياة':100, 'جماد':100, 'أشياء':100, 'منازل':100, 'طب':50, 'رياضة':2, 'أدب':10,
                                       'فلسطين':12, 'أمثالنا':12, 'ديربي الكورة':12})
         labels = [' '.join(bot._qn(q).split()).rstrip('؟') for q, _, _ in bot.QB.ALL_Q]
         counts = Counter(labels)
-        self.assertEqual(len({bot.question_id(row) for _,row,_ in TOPIC_QUESTIONS}), 1000)
+        self.assertEqual(len({bot.question_id(row) for _,row,_ in TOPIC_QUESTIONS}), len(TOPIC_QUESTIONS))
         for topic, row, note in TOPIC_QUESTIONS:
             q, options, index = row
             self.assertEqual(counts[' '.join(bot._qn(q).split()).rstrip('؟')], 1, q)

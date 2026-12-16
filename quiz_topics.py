@@ -1,7 +1,8 @@
 """A deterministic 1,000-question addition; no network or model calls at runtime."""
 from hashlib import blake2s
 from random import Random
-from quiz_geo_data import CAPITALS, CITIES
+from quiz_geo_data import CAPITALS
+from quiz_arab_cities import ARAB_CITIES, COUNTRIES, city_prompt
 from quiz_medicine import MEDICINE
 from quiz_topic_facts import FACTS, LEGACY_PACK_TOPUPS
 
@@ -38,13 +39,14 @@ def _facts():
 
 def _places():
     cap_names = [city for city, _, _ in CAPITALS]
-    countries = sorted({country for _, country, _ in CITIES})
+    countries = sorted(COUNTRIES.values())
     for city, country, _ in CAPITALS:
         q = f'أي مدينة هي عاصمة {country}'
         yield _row('جغرافيا', q, city, _rand(q).sample([x for x in cap_names if x != city], 3),
                    f'{city} هي عاصمة {country}.')
-    for city, country, _ in CITIES:
-        q = f'في أي بلد تقع مدينة {city}'
+    for cc, _, city, _ in ARAB_CITIES:
+        country = COUNTRIES[cc]
+        q = city_prompt(city)
         yield _row('مدن', q, country, _rand(q).sample([x for x in countries if x != country], 3),
                    f'{city} تقع في {country}.')
 

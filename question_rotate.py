@@ -10,6 +10,11 @@ def question_id(row):
     return blake2s(' '.join(row[0].split()).encode(), digest_size=8).hexdigest()
 
 
+# Target 12 medium, five easy and three harder in a full 20-question pack.
+# A typical seven-question draw targets four medium, two easy and one harder.
+_LEVEL_PATTERN = tuple("MEMHMMEMMHMEMMEMHMME")
+
+
 class Rotation:
     def __init__(self, read, write, window=120, groups=400, rng=random):
         self.read, self.write = read, write
@@ -18,13 +23,13 @@ class Rotation:
         self.locks = [threading.Lock() for _ in range(64)]
         self.cache_lock = threading.Lock()
 
-    def choose(self, chat, bank, n=1, categories=None):
+    def choose(self, chat, bank, n=1, categories=None, difficulty=None):
         if n <= 0 or not bank: return []
         chat = str(chat)
         with self.locks[hash(chat) % len(self.locks)]:
-            return self._choose(chat, bank, n, categories)
+            return self._choose(chat, bank, n, categories, difficulty)
 
-    def _choose(self, chat, bank, n, categories):
+    def _choose(self, chat, bank, n, categories, difficulty):
         with self.cache_lock:
             past = self.history.pop(chat, None)
         key = f'siraj:quiz:recent:{chat}'
@@ -37,7 +42,21 @@ class Rotation:
         indexed = {question_id(q):q for q in bank}
         seen = set(past)
         fresh = [qid for qid in indexed if qid not in seen]
-        if categories:
+        if difficulty and not categories:
+            bins = {}
+            for qid in fresh:
+                bins.setdefault(difficulty.get(qid), []).append(qid)
+            for squad in bins.values(): self.rng.shuffle(squad)
+            selected = []
+            for i in range(min(n, len(fresh))):
+                # Freshness and exact question count take priority when a tier is exhausted.
+                target = _LEVEL_PATTERN[i % len(_LEVEL_PATTERN)]
+                for tier in (target, "M", "E", "H", None):
+                    if bins.get(tier):
+                        selected.append(bins[tier].pop())
+                        break
+            self.rng.shuffle(selected)
+        elif categories:
             # Keep the mixed contest varied: sample across categories when possible.
             pool = {}
             for qid in fresh: pool.setdefault(categories.get(qid), []).append(qid)
