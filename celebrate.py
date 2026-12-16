@@ -142,3 +142,77 @@ def render_gif(name, title, subtitle, avatar, ar, font, text_w):
     q = [f.quantize(palette=pal, dither=Image.Dither.NONE) for f in frames]
     q[0].save(buf, "GIF", save_all=True, append_images=q[1:], duration=DELAY, loop=0, optimize=False, disposal=1)
     return buf.getvalue()
+
+
+def render_podium_gif(winners, winner_count, points, ar, font):
+    """Equal-size portraits for one or two leaders; larger ties get a shared card."""
+    from PIL import ImageOps
+    dim = 560
+    ink, light, pale = '#17263a', '#f8fbfa', '#bdd3d0'
+    sea, sea_dark, mint = '#205154', '#173b40', '#95efd3'
+    img = Image.new('RGB', (dim, dim), '#0e202b')
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle((16, 16, 544, 544), radius=31, fill='#152e39', outline='#3e6267', width=2)
+    draw.rounded_rectangle((34, 34, 526, 150), radius=22, fill=sea_dark)
+    draw.line((57, 150, 503, 150), fill='#437b7c', width=1)
+
+    def text(t, x, center_y, size, max_w, color, bold=True):
+        while True:
+            ft = font('Amiri-Bold.ttf' if bold else 'Amiri-Regular.ttf', size)
+            shaped = ar(t)
+            if draw.textlength(shaped, font=ft) <= max_w or size <= 23: break
+            size -= 2
+        while len(t) > 1 and draw.textlength(ar(t), font=ft) > max_w:
+            t = t[:-2].rstrip() + '…'
+        shaped = ar(t)
+        left, top, right, bottom = draw.textbbox((0, 0), shaped, font=ft)
+        draw.text((x - (left + right)/2, center_y - (top + bottom)/2), shaped, font=ft, fill=color)
+
+    def portrait(cx, cy, size, avatar):
+        r = size // 2
+        x, y = cx-r, cy-r
+        draw.rounded_rectangle((x-3,y-3,x+size+3,y+size+3),radius=28,fill=sea,outline=mint,width=2)
+        if avatar is None:
+            draw.ellipse((cx-r/2,cy-r/2,cx+r/2,cy+r/2),fill=mint)
+            text('١',cx,cy+1,int(r*.72),int(r*.75),ink)
+        else:
+            crop = ImageOps.fit(avatar.convert('RGB'), (size, size), Image.Resampling.LANCZOS)
+            mask = Image.new('L', (size, size))
+            ImageDraw.Draw(mask).rounded_rectangle((0, 0, size - 1, size - 1), radius=25, fill=255)
+            img.paste(crop, (x, y), mask)
+
+    text('نتائج مسابقة سراج', 280, 65, 30, 325, mint, bold=False)
+    text('المركز الأول', 280, 115, 55, 390, light)
+    if not winners:
+        portrait(280, 260, 145, None)
+        text(f'تعادل بين {winner_count} مشاركين', 280, 390, 43, 420, light)
+    else:
+        xs = [280] if len(winners) == 1 else [163, 397]
+        size = 172 if len(winners) == 1 else 150
+        if len(winners) == 2:
+            for x in xs:
+                draw.rounded_rectangle((x-107, 169, x+107, 408), radius=24, fill=sea_dark)
+        for x, (name, avatar) in zip(xs, winners):
+            portrait(x, 263, size, avatar)
+            text(name, x, 395 if len(winners)==1 else 375, 54 if len(winners)==1 else 40,
+                 440 if len(winners)==1 else 190, light)
+        if winner_count > 1:
+            text('المركز مشترك بالتعادل', 280, 432, 29, 390, pale, bold=False)
+    draw.rounded_rectangle((90, 466, 470, 518), radius=16, fill=sea)
+    score_line = f'{points} نقطة في المسابقة'
+    text(score_line, 280, 492, 34, 330, mint)
+
+    frames = []
+    backdrop = img.quantize(colors=192, method=Image.Quantize.MEDIANCUT)
+    for i in range(12):
+        im = img.copy()
+        sparkle = ImageDraw.Draw(im)
+        for j, (x,y) in enumerate(((58,71),(502,71),(55,492),(505,492))):
+            r = 2 + round(5 * (0.5 + 0.5 * math.cos((i + j*3) * math.tau / 12)))
+            sparkle.polygon(((x,y-r),(x+2,y-2),(x+r,y),(x+2,y+2),
+                             (x,y+r),(x-2,y+2),(x-r,y),(x-2,y-2)),fill=mint)
+        frames.append(im.quantize(palette=backdrop, dither=Image.Dither.NONE))
+    buf = io.BytesIO()
+    frames[0].save(buf, 'GIF', append_images=frames[1:], save_all=True, duration=100,
+                   loop=0, optimize=False, disposal=2)
+    return buf.getvalue()
