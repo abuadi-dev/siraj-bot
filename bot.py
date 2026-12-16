@@ -189,12 +189,18 @@ PEND = {}; PEND_LOCK = threading.Lock(); LAST_FLUSH = [time.time()]
 PEND_PROFILES = {}; PEND_STATUS = {}
 ACTIVITY_FLUSH_SECONDS = 14400
 
-def ucmd(*args):
-    if not (UP_URL and UP_TOK): return None
+def ucmd(*args, checked=False):
+    if not (UP_URL and UP_TOK):
+        if checked: raise RuntimeError("datastore unavailable")
+        return None
     try:
         r = requests.post(UP_URL, headers={"Authorization": f"Bearer {UP_TOK}"}, json=[str(a) for a in args], timeout=8)
-        return r.json().get("result")
+        data = r.json()
+        if checked and (not r.ok or "error" in data or "result" not in data):
+            raise RuntimeError("datastore read failed")
+        return data.get("result")
     except Exception as e:
+        if checked: raise
         print("ucmd err", e); return None
 
 def reg_group(chat, title, added_by=None, active=True):
@@ -1370,6 +1376,9 @@ def on_message(m):
     if not text: return
     group = m["chat"]["type"] in ("group", "supergroup")
     if group:
+        # A member can withdraw photo permission even during a silent contest.
+        if addressed(m) and avatar_optin_command(m, strip_name(text), silent=chat in CONTESTS or _contest_message_was_quiet(m)):
+            return
         received = getattr(TLS, "contest_at_receipt", None)
         if received is not None and received[0] == chat and received[1] is not CONTESTS.get(chat): return
         if _closed_contest_contains(m): return
@@ -1467,7 +1476,6 @@ def _reply_to_addressed_message(m, text, q):
             return send(chat, "طلبات الأغاني والأناشيد بالخاص أو بمجموعة فيها 50 عضو أو أقل.", mid)
         return do_song(chat, title, mid, nasheed)
     if joke_command(m, q): return
-    if not private and avatar_optin_command(m, q): return
     if not private and weekly_league_command(m, q): return
     if not private and player_rank_command(m, q): return
     if not private and quiz_replay_command(m, q): return
@@ -1815,7 +1823,7 @@ def contest_start(chat, mid, n, cat=None):
             CONTESTS[chat] = {"scores": {}, "names": {}, "fast": {}, "stop": False, "total": len(qs), "quiet_start": int(time.time())}
             created = True
         title = ("مسابقة %s" % cat) if cat else "مسابقة منوعات"
-        send(chat, "تبدأ الآن %s من %d أسئلة.\nلكل سؤال %d ثانية، والترتيب حسب عدد الإجابات الصحيحة فقط. نقاط الرصيد منفصلة عن ترتيب المسابقة.\nبالتوفيق للجميع." % (title, len(qs), CONTEST_ANSWER_SECONDS))
+        send(chat, "تبدأ الآن %s من %d أسئلة.\nلكل سؤال %d ثانية، ولكل إجابة صحيحة نقطة، وأول إجابة صحيحة لكل سؤال إلها نقطة سرعة إضافية. الترتيب بمجموع النقاط.\nبالتوفيق للجميع." % (title, len(qs), CONTEST_ANSWER_SECONDS))
         thread_id = getattr(TLS, "thread", None)
         threading.Thread(target=contest_run, args=(chat, qs, thread_id, slot), daemon=False).start()
         submitted = True
@@ -1838,7 +1846,7 @@ def contest_run(chat, qs, thread_id=None, slot=None):
             order = list(range(4)); random.shuffle(order)
             o2 = [opts[k] for k in order]; ci2 = order.index(ci)
             r = tg("sendPoll", chat_id=chat, question="السؤال %d من %d: %s" % (i + 1, len(qs), q), options=[{"text": option} for option in o2], type="quiz",
-                   correct_option_ids=[ci2], is_anonymous=False, hide_results_until_closes=True, open_period=CONTEST_ANSWER_SECONDS, **quiz_explanation(q))
+                   correct_option_ids=[ci2], is_anonymous=False, open_period=CONTEST_ANSWER_SECONDS, **quiz_explanation(q))
             if r.get("ok"):
                 poll_id = r["result"]["poll"]["id"]
                 c["asked"] = c.get("asked", 0) + 1
@@ -1864,27 +1872,40 @@ def contest_run(chat, qs, thread_id=None, slot=None):
 # ---------- animated winner celebration (opt-in avatar, one message, text fallback) ----------
 def _avatar_key(chat): return f"siraj:avatar_ok:{chat}"
 
-def avatar_optin_command(m, q):
-    """Only the user themself can switch their own picture on or off for winner cards."""
-    qn = _qn(q)
-    if not re.search(r"صورتي", qn): return False
-    on = re.search(r"(?:اظهر|ظهر|استخدم|حط|خلي)\w*\s+صورتي", qn) or re.search(r"صورتي\s+(?:بالفوز|بالاحتفال|بالمسابقه|بالمسابقة)", qn)
-    off = re.search(r"(?:لا|ما|الغ|الغي|وقف|اوقف|بلا)\w*\s*(?:\w+\s+)?صورتي", qn)
+def avatar_optin_command(m, q, *, silent=False):
+    """A member explicitly authorizes only their own photo in this group."""
+    qn = _qn(q).strip(" ؟?!.،")
+    on = qn in ("اظهر صورتي", "اظهر صورتي ببطاقه الفوز", "اظهر صورتي بالفوز", "اوافق على عرض صورتي ببطاقه الفوز")
+    off = qn in ("لا تظهر صورتي", "وقف عرض صورتي", "الغ عرض صورتي", "اخف صورتي")
     if not (on or off): return False
-    chat = m["chat"]["id"]; uid = (m.get("from") or {}).get("id")
-    if not uid: return False
-    if off:
-        ucmd("HSET", _avatar_key(chat), uid, "off")
-        send(chat, "تمام، ما رح تظهر صورتك في بطاقة الفوز.", m["message_id"])
-    else:
-        ucmd("HDEL", _avatar_key(chat), uid)
-        send(chat, "تمام، إذا فزت بمسابقة رح تظهر صورة حسابك في بطاقة الفوز. لإلغاء ذلك اكتب: سراج لا تظهر صورتي.", m["message_id"])
+    sender = m.get("from") or {}
+    chat = m["chat"]["id"]; uid = sender.get("id")
+    if not uid or sender.get("is_bot") or m.get("sender_chat") or m["chat"].get("type") not in ("group", "supergroup"):
+        return False
+    try:
+        changed = ucmd("HSET", _avatar_key(chat), uid, "podium:on" if on else "off", checked=True)
+        if changed not in (0, 1): raise RuntimeError("preference write not confirmed")
+    except Exception:
+        if not silent: send(chat, "ما قدرت أحفظ اختيارك. جرّب مرة ثانية.", m["message_id"])
+        return True
+    if not silent:
+        text = ("إذا فزت، ممكن تظهر صورتك في بطاقة الفوز بهالمجموعة بس. لإيقافها اكتب: سراج لا تظهر صورتي."
+                if on else "شلت السماح بعرض صورتك في بطاقات الفوز الجديدة بهالمجموعة.")
+        send(chat, text, m["message_id"])
     return True
 
-def _winner_avatar(chat, uid):
-    """Profile photo shown by default (only what Telegram returns to the bot). A user who wrote the opt-out phrase is skipped. Any failure means no picture."""
+
+def _podium_photo_allowed(chat, uid):
     try:
-        if ucmd("HGET", _avatar_key(chat), uid) == "off": return None
+        return ucmd("HGET", _avatar_key(chat), uid, checked=True) == "podium:on"
+    except Exception:
+        return False
+
+
+def _winner_avatar(chat, uid):
+    """An accessible Telegram photo is still never reused without group opt-in."""
+    try:
+        if not _podium_photo_allowed(chat, uid): return None
         ph = tg("getUserProfilePhotos", user_id=uid, limit=1)
         sizes = ((ph.get("result") or {}).get("photos") or [[]])[0]
         if not sizes: return None
@@ -1922,46 +1943,93 @@ def send_winner_celebration(chat, uid, name, score, total, caption_html, avatar=
             except Exception: pass
     return send_html(chat, caption_html)
 
+def send_contest_podium(chat, leaders, points, caption):
+    """One contest result; no winner is singled out during a multi-way tie."""
+    path = None
+    attempted = False
+    try:
+        import celebrate
+        visible = _html.unescape(re.sub(r"<[^>]*>", "", caption))
+        if len(visible.encode("utf-16-le")) // 2 > 1024: raise ValueError("caption too long")
+        portraits = []
+        if len(leaders) <= 2:
+            quiet = legacy_auto_quiet(chat)
+            portraits = [(name, None if quiet else _winner_avatar(chat, uid))
+                         for uid, name in leaders]
+        gif = celebrate.render_podium_gif(portraits, len(leaders), points, _ar, _font)
+        # Photo requests and rendering can take time. Honor an intervening revoke.
+        if any(image is not None for _, image in portraits):
+            permitted = [(name, image if image is not None and _podium_photo_allowed(chat, uid) else None)
+                         for (uid, _), (name, image) in zip(leaders, portraits)]
+            if any(old is not None and new is None for (_, old), (_, new) in zip(portraits, permitted)):
+                gif = celebrate.render_podium_gif(permitted, len(leaders), points, _ar, _font)
+        with tempfile.NamedTemporaryFile(suffix=".gif", delete=False) as f:
+            path = f.name
+            f.write(gif)
+        attempted = True
+        result = upload("sendAnimation", "animation", chat, path, None, caption=noemo(caption), parse_mode="HTML")
+        if result.get("ok"): return result
+        # Fall back after an explicit, non-throttling Telegram rejection; an
+        # ambiguous failure may already have produced a visible card.
+        status = result.get("error_code")
+        if result.get("suppressed") or type(status) is not int or not (400 <= status < 500) or status == 429:
+            return result
+    except Exception as exc:
+        if attempted:
+            print("contest card delivery uncertain", type(exc).__name__)
+            return {}
+        print("contest card fallback", type(exc).__name__)
+    finally:
+        if path:
+            try: os.unlink(path)
+            except OSError: pass
+    return send_html(chat, caption)
+
+
 def finish_contest(chat):
     c = CONTESTS.get(chat) or {}
     fast = c.get("fast", {})
     recorded = c.get("correct")
+    names = c.get("names", {})
     def right(uid, pts):
         return recorded.get(uid, 0) if recorded is not None else max(0, pts - fast.get(uid, 0))
-    sc = sorted(c.get("scores", {}).items(), key=lambda row: -right(*row))
-    if not sc:
+    def display_name(uid):
+        return names.get(uid) or "مشارك"
+    ordered = sorted(((pts, uid) for uid, pts in c.get("scores", {}).items()), key=lambda item: -item[0])
+    if not ordered:
         return send(chat, "انتهت المسابقة. لم تُسجَّل إجابات صحيحة.")
-    uid1, points = sc[0]
-    s1 = right(uid1, points)
-    name1 = c["names"].get(uid1, "مشارك")
+    buckets = {}
+    for pts, uid in ordered:
+        buckets.setdefault(pts, []).append(uid)
     asked = c.get("asked", c.get("total", 0))
     labels = ["الأول", "الثاني", "الثالث", "الرابع", "الخامس"]
-    first_tie = len(sc) > 1 and right(*sc[1]) == s1
-    lines = ["انتهت فعالية المسابقة، والنتائج النهائية:", ""]
-    previous, place = None, 0
-    for i, (uid, points) in enumerate(sc[:5]):
-        correct = right(uid, points)
-        if correct != previous: place = i
-        label = "الفائز الأول" if i == 0 and not first_tie else "المركز " + labels[place]
-        name = mention(uid, c["names"].get(uid, "مشارك"))
-        if i == 0 and not first_tie:
-            lines.extend([f"{label}: {name}", f"أجاب على {correct} من {asked} أسئلة بشكل صحيح."])
-        else:
-            lines.append(f"{label}: {name} بـ {correct} إجابات صحيحة")
-        previous = correct
-    if len(sc) > 5 and right(*sc[5]) == right(*sc[4]):
-        lines.append("في مشاركين آخرين عندهم نفس عدد الإجابات الصحيحة عند حدّ أول خمسة.")
-    lines.append("المتساوين بعدد الإجابات الصحيحة إلهم نفس المركز؛ السرعة ما بتحسم الترتيب.")
-    if first_tie:
-        r = send_html(chat, "\n".join(lines))
-    else:
-        total = get_points(chat, uid1)
+    lines = ["<b>نتائج مسابقة سراج</b>", ""]
+    remaining = 5
+    for place, (pts, group) in enumerate(buckets.items()):
+        if not remaining: break
+        shown = group[:remaining]
+        mark = " (تعادل)" if len(group) > 1 else ""
+        lines.append(f"<b>المركز {labels[place]}{mark}:</b> {pts} نقطة")
+        for uid in shown:
+            correct = right(uid, pts)
+            base = f"{correct} من {asked} صح" if asked else f"{correct} صح"
+            lines.append(f"{mention(uid, display_name(uid))} ({base}، سرعة: +{fast.get(uid, 0)})")
+        if extra := len(group)-len(shown):
+            lines.append(f"وفي {extra} غيرهم بنفس المركز.")
+        lines.append("")
+        remaining -= len(shown)
+    lines.append("كل صح بنقطة، وأول صح بكل سؤال إله نقطة سرعة إضافية. المجموع المتساوي إله نفس المركز.")
+    points, first = next(iter(buckets.items()))
+    if len(first) == 1:
+        total = get_points(chat, first[0])
         if total: lines.append(f"رصيد الفائز في المجموعة: {total} نقطة.")
-        r = send_winner_celebration(chat, uid1, name1, s1, asked, "\n".join(lines))
+    leaders = [(uid, display_name(uid)) for uid in first]
+    r = send_contest_podium(chat, leaders, points, "\n".join(lines))
     try:
         if r.get("ok") and r["result"].get("message_id"):
             tg("pinChatMessage", chat_id=chat, message_id=r["result"]["message_id"], disable_notification=True)
     except Exception: pass
+
 
 def on_poll_answer(pa):
     pid = pa.get("poll_id")
@@ -2071,7 +2139,7 @@ def media_clue_command(m, q, started_by_admin=False):
         order = random.sample(range(4), 4)
         ci = order.index(correct)
         result = tg("sendPoll", chat_id=chat, question=question, options=[{"text": options[i]} for i in order],
-                    type="quiz", correct_option_ids=[ci], is_anonymous=False, hide_results_until_closes=True, open_period=30)
+                    type="quiz", correct_option_ids=[ci], is_anonymous=False, open_period=30)
         if result.get("ok"):
             POLLS[result["result"]["poll"]["id"]] = {"chat": chat, "ci": ci, "first": False, "dq": True, "until": time.monotonic()+40}
         else:
@@ -2333,7 +2401,7 @@ def oneq_command(m, q):
     o2 = [opts[k] for k in order]; ci2 = order.index(ci)
     label = f"سؤال سريع ({cat}): " if cat else "سؤال سريع: "
     r = tg("sendPoll", chat_id=chat, question=label + q2, options=[{"text": option} for option in o2], type="quiz",
-           correct_option_ids=[ci2], is_anonymous=False, hide_results_until_closes=True, open_period=60, **quiz_explanation(q2))
+           correct_option_ids=[ci2], is_anonymous=False, open_period=60, **quiz_explanation(q2))
     if r.get("ok"):
         _quiz_stat(chat, "quick", "cat:" + (cat or "منوعات"))
         POLLS[r["result"]["poll"]["id"]] = {"chat": chat, "ci": ci2, "first": False, "dq": True, "until": time.monotonic() + 75}
