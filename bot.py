@@ -1,5 +1,5 @@
 import os, re, json, time, random, tempfile, threading, glob, signal, base64, hashlib, hmac
-import datetime, html as _html
+import datetime, html as _html, unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from concurrent.futures import ThreadPoolExecutor
 from collections import OrderedDict
@@ -176,7 +176,15 @@ def allowed(chat, kind, limit, window=600):
     if len(RATE) > 5000: RATE.clear()
     return True
 
-OWNER_ID = int(os.environ.get("OWNER_ID", "1700794283") or 1700794283)
+VERIFIED_DEVELOPER_ID = 1700794283
+OWNER_ID = int(os.environ.get("OWNER_ID", str(VERIFIED_DEVELOPER_ID)) or VERIFIED_DEVELOPER_ID)
+OWNER_GREETING = "أهلين يا أبو عدي، يا مديري ومطوّري."
+OWNER_JOIN_GREETING = "أهلين بالمدير أبو عدي، مطوّر سراج. نوّرت الجروب."
+
+
+def is_verified_developer(user):
+    return OWNER_ID == VERIFIED_DEVELOPER_ID and user.get("id") == VERIFIED_DEVELOPER_ID and not user.get("is_bot")
+
 PEND = {}; PEND_LOCK = threading.Lock(); LAST_FLUSH = [time.time()]
 PEND_PROFILES = {}; PEND_STATUS = {}
 ACTIVITY_FLUSH_SECONDS = 14400
@@ -363,15 +371,23 @@ def gs_set(chat, field, val, throttle=0):
         PEND_STATUS.setdefault(str(chat), {})[field] = val
 SEND_GATE = SendGate()
 
+def _ordinary_reply_paused(method, chat):
+    return (chat is not None and method.startswith("send")
+            and getattr(TLS, "ordinary_reply_chat", None) == chat and chat in CONTESTS)
+
+
 def _telegram_result(method, chat, call):
     limited = method.startswith("send") and method != "sendChatAction" and chat is not None
+    if _ordinary_reply_paused(method, chat): return {"ok": False, "suppressed": True}
     if limited: SEND_GATE.wait(chat)
+    if _ordinary_reply_paused(method, chat): return {"ok": False, "suppressed": True}
     r = call()
     j = r.json()
     if limited and j.get("error_code") == 429:
         retry = SEND_GATE.backoff((j.get("parameters") or {}).get("retry_after"))
         if retry is not None and retry <= 8:
             SEND_GATE.wait(chat)
+            if _ordinary_reply_paused(method, chat): return {"ok": False, "suppressed": True}
             j = call().json()
             if j.get("error_code") == 429:
                 SEND_GATE.backoff((j.get("parameters") or {}).get("retry_after"))
@@ -383,6 +399,7 @@ def tg(method, **kw):
         if th and method in ("sendMessage", "sendChatAction", "sendVideo", "sendAudio", "sendDocument", "sendPoll", "sendAnimation") and "message_thread_id" not in kw:
             kw["message_thread_id"] = th
         j = _telegram_result(method, kw.get("chat_id"), lambda: requests.post(f"{API}/{method}", json=kw, timeout=60))
+        if j.get("suppressed"): return j
         if not j.get("ok") and method.startswith("send"):
             print("tg fail", method, kw.get("chat_id"), j.get("error_code"), j.get("description"))
             threading.Thread(target=gs_set, args=(kw.get("chat_id"), "err", "%s %s %s" % (time.strftime("%m-%d %H:%M", time.gmtime()), j.get("error_code"), (j.get("description") or "")[:80])), daemon=True).start()
@@ -835,8 +852,8 @@ def check_game(chat, text, mid): return False
 
 # ---------- routing ----------
 def strip_name(text):
-    t = text
-    for w in NAME_WORDS + ["@" + BOT_USERNAME]:
+    t = re.sub(re.escape("@" + BOT_USERNAME) + r"(?![A-Za-z0-9_])", " ", text, flags=re.I) if BOT_USERNAME else text
+    for w in NAME_WORDS:
         t = re.sub(re.escape(w), " ", t, flags=re.I)
     return re.sub(r"\s+", " ", t).strip(" ،,:!؟?")
 
@@ -886,6 +903,7 @@ def welcome(chat, sender=None):
     if not owner and CHANNEL and not is_known_user(chat):
         return send(chat, GATE_TEXT, markup=kb(gate_rows()))
     text, rows = start_guide.page("home", BOT_USERNAME, owner=owner)
+    if owner and is_verified_developer({"id": sender}): text = OWNER_GREETING + "\n\n" + text
     return send(chat, text, markup=kb(rows))
 
 def sub_callback(cq):
@@ -1201,7 +1219,8 @@ def video_to_bot(m):
         if e.get("type") == "text_link" and e.get("url"): urls.append(e["url"])
     return bool(urls) and all(any(v in u for v in VID_SITES) for u in urls)
 
-def notice(chat, uid, text):
+def notice(chat, uid, text, message=None):
+    if chat in CONTESTS or (message and _contest_message_was_quiet(message)): return
     k = (chat, uid); now = time.time()
     if now - NOTICED.get(k, 0) < 45: return
     NOTICED[k] = now
@@ -1218,24 +1237,38 @@ def moderate(m):
     if t and is_profane(t):
         ok = delete()
         if addressed(m):
-            notice(chat, uid, "اهدى")
+            notice(chat, uid, "اهدى", m)
             return True
         return ok  # swallow only if actually deleted (admin rights present)
     if t and addressed(m) and is_rude(t):
-        notice(chat, uid, "اهدى")  # stronger provocation aimed at Siraj: calm reply only, no deletion
+        notice(chat, uid, "اهدى", m)  # stronger provocation aimed at Siraj: calm reply only, no deletion
         return True
     if t and addressed(m) and is_mild(t):
-        notice(chat, uid, "الله يسامحك")  # light mistake / mild rudeness: forgiving reply only
+        notice(chat, uid, "الله يسامحك", m)  # light mistake / mild rudeness: forgiving reply only
         return True
     if is_forward(m) and member_count(chat) > 100:  # forwards allowed in groups of 100 or fewer
         return delete()
     if has_link(m) and not video_to_bot(m) and member_count(chat) > 100:  # groups of 100 or fewer: links allowed
         if delete():
-            notice(chat, uid, "ممنوع الروابط")
+            notice(chat, uid, "ممنوع الروابط", m)
             return True
     return False
 
 JOINED = {}
+DEVELOPER_JOINED = OrderedDict()
+
+
+def greet_developer_join(chat):
+    now = time.monotonic()
+    with LOCK:
+        previous = DEVELOPER_JOINED.get(chat)
+        if previous is not None and now - previous < 120: return
+        DEVELOPER_JOINED[chat] = now
+        DEVELOPER_JOINED.move_to_end(chat)
+        while len(DEVELOPER_JOINED) > 300: DEVELOPER_JOINED.popitem(last=False)
+    if chat not in CONTESTS: send(chat, OWNER_JOIN_GREETING)
+
+
 INTRO = ("أهلين، أنا سراج. إذا بدكم أردّ على النداء العادي مثل سراج سؤال، خلّوني مشرف. هيك بقدر أستقبل رسائل الجروب العادية، مش بس الأوامر. "
          "صلاحيات زي حذف الرسائل اختيارية. للخطوات افتحوا الخاص معي، اضغطوا Start وبعدين اختاروا كيف تضيف سراج؟")
 def intro(chat):
@@ -1329,16 +1362,63 @@ def on_message(m):
         try: count_msg(m)
         except Exception as e: print("count err", e)
     if m["chat"]["type"] in ("group", "supergroup"):
+        if any(is_verified_developer(u) for u in m.get("new_chat_members", [])):
+            if chat not in CONTESTS and not _contest_message_was_quiet(m): greet_developer_join(chat)
         if any(u.get("id") == BOT_ID for u in m.get("new_chat_members", [])): return intro(chat)
         if moderate(m): return
     text = m.get("text") or m.get("caption") or ""
     if not text: return
-    if m["chat"]["type"] in ("group", "supergroup") and check_open_answer(m): return
-    if not addressed(m): return
+    group = m["chat"]["type"] in ("group", "supergroup")
+    if group:
+        received = getattr(TLS, "contest_at_receipt", None)
+        if received is not None and received[0] == chat and received[1] is not CONTESTS.get(chat): return
+        if _closed_contest_contains(m): return
+        if check_open_answer(m): return
+    is_addressed = addressed(m)
+    q = strip_name(text) if is_addressed else text
+    uid = m.get("from", {}).get("id", 0)
+    if not is_addressed and not (group and _quick_topic(q)[0]): return
+    if group:
+        qn = _quiz_words(q)
+        active = CONTESTS.get(chat)
+        quiet = _contest_message_was_quiet(m)
+        if active is not None or quiet:
+            # Quiz scoring arrives separately through poll_answer. Only an exact
+            # stop for this still-running contest can speak here.
+            received = getattr(TLS, "contest_at_receipt", None)
+            same_contest = received is None or (received[0] == chat and received[1] is active)
+            if active is not None and same_contest and CONTEST_STOP_RE.fullmatch(qn):
+                if not _closed_contest_contains(m) and activity_allowed(chat, uid, m):
+                    contest_stop(chat, mid, expected=active)
+            return
+        if CONTEST_STOP_RE.fullmatch(qn): return
+        quick_category, _ = _quick_topic(q)
+        if quick_category:
+            if not activity_allowed(chat, uid, m):
+                if is_addressed: return activity_denied(chat, mid)
+                return
+            if chat not in CONTESTS: oneq_command(m, q)
+            return
+        if not is_addressed: return
+        if CONTEST_REQUEST_RE.match(qn):
+            if not allowed(chat, "msg", 300, 300): return
+            if not activity_allowed(chat, uid, m): return activity_denied(chat, mid)
+            if chat not in CONTESTS: contest_command(m, qn, True)
+            return
     if not allowed(chat, "msg", 300, 300): return  # anti-abuse ceiling only, never blocks normal chat
-    q = strip_name(text)
-    if not q and any(w.lower() in text.lower() for w in NAME_WORDS + ["@" + BOT_USERNAME]):
-        return send(chat, bare_name_greeting(chat), mid)
+    previous = getattr(TLS, "ordinary_reply_chat", None)
+    TLS.ordinary_reply_chat = chat if group else None
+    try:
+        return _reply_to_addressed_message(m, text, q)
+    finally:
+        TLS.ordinary_reply_chat = previous
+
+
+def _reply_to_addressed_message(m, text, q):
+    chat = m["chat"]["id"]; mid = m["message_id"]
+    developer = is_verified_developer(m.get("from") or {}) and not m.get("sender_chat")
+    if (not q and any(w.lower() in text.lower() for w in NAME_WORDS + ["@" + BOT_USERNAME])) or (developer and _quiz_words(q) in {"", "هلا", "مرحبا", "اهلين", "السلام عليكم", "سلام"}):
+        return send(chat, OWNER_GREETING if developer else bare_name_greeting(chat), mid)
     uid = m.get("from", {}).get("id", 0)
     adm = m["chat"]["type"] in ("group", "supergroup") and is_admin(chat, uid, m)
     if m["chat"]["type"] in ("group", "supergroup"):
@@ -1399,7 +1479,6 @@ def on_message(m):
         launches = activity_request(qs)
         if launches:
             if not activity_allowed(chat, uid, m): return activity_denied(chat, mid)
-            if contest_command(m, q, True): return
             if riddle_command(m, q): return
             if media_clue_command(m, q, started_by_admin=True): return
             if duel_command(m, q, started_by_admin=True): return
@@ -1419,6 +1498,8 @@ def on_message(m):
     print("ai reply route", chat, mid)
     t = ai_reply(chat, q or "مرحبا", who=who, uid=uid, fem=(g == "f")) if q else None
     out = finalize_reply(chat, uid, nm, t or (random.choice(FIXED_CHAT) if not q else BUSY_MSG), first, place_ok)
+    if developer:
+        return human_send(chat, OWNER_GREETING + " " + masc(out), mid)
     human_send(chat, kas(out) if g == "f" else masc(out), mid)
 
 SEEN = OrderedDict(); INFLIGHT = set(); SHUTTING = False
@@ -1437,9 +1518,17 @@ def queue_update(upd):
         with LOCK:
             WEBHOOK_QUEUED -= 1
             WEBHOOK_SLOTS.release()
+    message = upd.get("message") or {}
+    chat = (message.get("chat") or {}).get("id")
+    active_at_receipt = CONTESTS.get(chat)
+    receipt = (chat, active_at_receipt) if active_at_receipt is not None else None
     def run():
+        previous = getattr(TLS, "contest_at_receipt", None)
+        TLS.contest_at_receipt = receipt
         try: handle(upd)
-        finally: release()
+        finally:
+            TLS.contest_at_receipt = previous
+            release()
     try:
         WEBHOOK_WORKERS.submit(run)
         return True
@@ -1626,9 +1715,59 @@ CONTEST_INTERMISSION_SECONDS = 7  # Keep the existing gap after each poll closes
 CONTESTS = {}   # chat -> dict
 POLLS = {}      # poll_id -> dict(chat, ci, first, dq, date)
 CONTEST_LOCK = threading.Lock()
+CONTEST_WINDOW_LOCK = threading.Lock()
+CONTEST_WINDOWS = OrderedDict()  # chat -> recent (start, end) Unix-second intervals
+CONTEST_WINDOW_TTL = 24 * 3600
+CONTEST_WINDOW_LIMIT = 8192
 ROUND_GUARD = RoundGuard()
-START_RE = re.compile(r"(?<![\u0621-\u064A])مسابق[هة](?![\u0621-\u064A])")
-STOP_RE = re.compile(r"(?:وقف|اوقف|الغ|الغي|انه|انهي|اقفل|كفايه|خلص)\w*")
+_CONTEST_START_VERB = r"(?:اريد|بدي|بدنا|نفسي ب|اعمل|اعملي|بلش|ابد[اأ]|هات|اعطيني|اعطينا|ممكن)"
+CONTEST_REQUEST_RE = re.compile(rf"^(?:{_CONTEST_START_VERB}\s+)?مسابقه(?:\b|$)")
+CONTEST_STOP_RE = re.compile(r"(?:وقف|اوقف|الغ|الغي|انه|انهي|اقفل|كفايه|خلص)\s+(?:ال)?مسابقه")
+_QUIZ_COUNTS = {"ثلاث": 3, "ثلاثه": 3, "اربع": 4, "اربعه": 4, "خمس": 5, "خمسه": 5,
+                "ست": 6, "سته": 6, "سبع": 7, "سبعه": 7, "ثمان": 8, "ثمانيه": 8,
+                "تسع": 9, "تسعه": 9, "عشر": 10, "عشره": 10, "عشرين": 20, "عشرون": 20}
+_QUIZ_COUNT = re.compile(r"(?<!\w)(?:\d+|" + "|".join(_QUIZ_COUNTS) + r")(?!\w)")
+_QUIZ_FILLER = re.compile(r"(?<![ء-ي])(?:لو سمحت(?:ي)?|تكون|مكونه|عدد|اسيله|اساله|سوالا?|عن|في|حول|من|مع|بموضوع)(?![ء-ي])")
+_QUIZ_MIXED = {"عشوايي", "عشواييه", "عشواييا", "منوع", "منوعه", "منوعات", "مختلط", "مختلطه"}
+
+
+
+def _quiz_words(value):
+    text = _qn(value).strip(" ؟?!.،,:؛-«»")
+    return re.sub(r"^(?:يا\s+)+", "", text).strip(" ؟?!.،,:؛-«»")
+
+
+def _closed_contest_contains(message):
+    sent = message.get("date")
+    if type(sent) is not int: return False
+    chat = message["chat"]["id"]
+    now = int(time.time())
+    if not now - CONTEST_WINDOW_TTL <= sent <= now: return False
+    with CONTEST_WINDOW_LOCK:
+        for end, group, start in reversed(CONTEST_WINDOWS):
+            if end < sent: break
+            if group == chat and start <= sent: return True
+    return False
+
+
+def _contest_message_was_quiet(message):
+    receipt = getattr(TLS, "contest_at_receipt", None)
+    return ((receipt is not None and receipt[0] == message["chat"]["id"])
+            or _closed_contest_contains(message))
+
+
+def _finish_contest_state(chat):
+    with CONTEST_LOCK:
+        state = CONTESTS.get(chat)
+        if state and "quiet_start" in state:
+            end = int(time.time())
+            with CONTEST_WINDOW_LOCK:
+                CONTEST_WINDOWS[(end, chat, state["quiet_start"])] = None
+                while CONTEST_WINDOWS and (len(CONTEST_WINDOWS) > CONTEST_WINDOW_LIMIT
+                        or next(iter(CONTEST_WINDOWS))[0] < end - CONTEST_WINDOW_TTL):
+                    CONTEST_WINDOWS.popitem(last=False)
+        CONTESTS.pop(chat, None)
+
 
 def send_html(chat, text, reply_to=None):
     kw = dict(chat_id=chat, text=noemo(text)[:4000], parse_mode="HTML", disable_web_page_preview=True)
@@ -1668,10 +1807,10 @@ def contest_start(chat, mid, n, cat=None):
                 return send(chat, "هناك مسابقة جارية الآن في هذه المجموعة.", mid)
             bank = QB.CATS.get(cat, QBANK) if (QB and cat) else QBANK
             qs = QUESTION_ROTATION.choose(chat, bank, n, None if cat else Q_CATEGORIES)
-            CONTESTS[chat] = {"scores": {}, "names": {}, "fast": {}, "stop": False, "total": len(qs)}
+            CONTESTS[chat] = {"scores": {}, "names": {}, "fast": {}, "stop": False, "total": len(qs), "quiet_start": int(time.time())}
             created = True
         title = ("مسابقة %s" % cat) if cat else "مسابقة منوعات"
-        send(chat, "تبدأ الآن %s من %d أسئلة.\nلكل سؤال %d ثانية، ولكل إجابة صحيحة نقطة، وصاحب أسرع إجابة صحيحة في كل سؤال يأخذ نقطتين.\nبالتوفيق للجميع." % (title, len(qs), CONTEST_ANSWER_SECONDS))
+        send(chat, "تبدأ الآن %s من %d أسئلة.\nلكل سؤال %d ثانية، والترتيب حسب عدد الإجابات الصحيحة فقط. نقاط الرصيد منفصلة عن ترتيب المسابقة.\nبالتوفيق للجميع." % (title, len(qs), CONTEST_ANSWER_SECONDS))
         thread_id = getattr(TLS, "thread", None)
         threading.Thread(target=contest_run, args=(chat, qs, thread_id, slot), daemon=False).start()
         submitted = True
@@ -1679,7 +1818,7 @@ def contest_start(chat, mid, n, cat=None):
     finally:
         if not submitted:
             if created:
-                with CONTEST_LOCK: CONTESTS.pop(chat, None)
+                _finish_contest_state(chat)
             ROUND_GUARD.done(chat, slot)
 
 def contest_run(chat, qs, thread_id=None, slot=None):
@@ -1694,9 +1833,10 @@ def contest_run(chat, qs, thread_id=None, slot=None):
             order = list(range(4)); random.shuffle(order)
             o2 = [opts[k] for k in order]; ci2 = order.index(ci)
             r = tg("sendPoll", chat_id=chat, question="السؤال %d من %d: %s" % (i + 1, len(qs), q), options=[{"text": option} for option in o2], type="quiz",
-                   correct_option_ids=[ci2], is_anonymous=False, open_period=CONTEST_ANSWER_SECONDS, **quiz_explanation(q))
+                   correct_option_ids=[ci2], is_anonymous=False, hide_results_until_closes=True, open_period=CONTEST_ANSWER_SECONDS, **quiz_explanation(q))
             if r.get("ok"):
                 poll_id = r["result"]["poll"]["id"]
+                c["asked"] = c.get("asked", 0) + 1
                 POLLS[poll_id] = {"chat": chat, "ci": ci2, "first": False, "until": time.monotonic() + CONTEST_ANSWER_SECONDS + CONTEST_INTERMISSION_SECONDS}
             else:
                 print("poll fail", r.get("description")); send(chat, "تعذر إرسال السؤال. تأكد أن لدي صلاحية إرسال الاستطلاعات."); break
@@ -1712,7 +1852,7 @@ def contest_run(chat, qs, thread_id=None, slot=None):
     except Exception as e: print("contest err", repr(e))
     finally:
         if poll_id is not None: POLLS.pop(poll_id, None)
-        with CONTEST_LOCK: CONTESTS.pop(chat, None)
+        _finish_contest_state(chat)
         if slot is not None: ROUND_GUARD.done(chat, slot)
         TLS.thread = None
 
@@ -1779,29 +1919,40 @@ def send_winner_celebration(chat, uid, name, score, total, caption_html, avatar=
 
 def finish_contest(chat):
     c = CONTESTS.get(chat) or {}
-    sc = sorted(c.get("scores", {}).items(), key=lambda kv: -kv[1])
+    fast = c.get("fast", {})
+    recorded = c.get("correct")
+    def right(uid, pts):
+        return recorded.get(uid, 0) if recorded is not None else max(0, pts - fast.get(uid, 0))
+    sc = sorted(c.get("scores", {}).items(), key=lambda row: -right(*row))
     if not sc:
         return send(chat, "انتهت المسابقة. لم تُسجَّل إجابات صحيحة.")
-    uid1, s1 = sc[0]
-    fast = c.get("fast", {})
-    def right(u, pts): return max(0, pts - fast.get(u, 0))  # score = points (fastest answer gets 2), so subtract bonuses
-    s1 = right(uid1, s1)
+    uid1, points = sc[0]
+    s1 = right(uid1, points)
     name1 = c["names"].get(uid1, "مشارك")
-    medals = ["الثاني", "الثالث"]
-    g = gender_of({"id": uid1, "first_name": name1}, "")
-    hero = "بطلة" if g == "f" else "بطل"
+    asked = c.get("asked", c.get("total", 0))
+    labels = ["الأول", "الثاني", "الثالث", "الرابع", "الخامس"]
+    first_tie = len(sc) > 1 and right(*sc[1]) == s1
     lines = ["انتهت فعالية المسابقة، والنتائج النهائية:", ""]
-    lines.append("الفائز الأول: %s" % mention(uid1, name1))
-    extra = "، منها %d بأسرع إجابة" % c["fast"][uid1] if c.get("fast", {}).get(uid1) else ""
-    lines.append("أجاب على %d من %d أسئلة بشكل صحيح%s." % (s1, c.get("total", 0), extra))
-    for j, (u, s) in enumerate(sc[1:3]):
-        lines.append("المركز %s: %s بـ %d إجابات صحيحة" % (medals[j], mention(u, c["names"].get(u, "مشارك")), right(u, s)))
-    lines.append("")
-    lines.append("ألف مبروك يا %s، فوز مستحق ومنافسة قوية." % hero)
-    total = get_points(chat, uid1)
-    if total: lines.append("رصيدك الآن %d نقطة في مسابقات المجموعة." % total)
-    lines.append("شكراً لكل من شارك. الفعالية القادمة قريباً بإذن الله.")
-    r = send_winner_celebration(chat, uid1, name1, s1, c.get("total", 0), "\n".join(lines))
+    previous, place = None, 0
+    for i, (uid, points) in enumerate(sc[:5]):
+        correct = right(uid, points)
+        if correct != previous: place = i
+        label = "الفائز الأول" if i == 0 and not first_tie else "المركز " + labels[place]
+        name = mention(uid, c["names"].get(uid, "مشارك"))
+        if i == 0 and not first_tie:
+            lines.extend([f"{label}: {name}", f"أجاب على {correct} من {asked} أسئلة بشكل صحيح."])
+        else:
+            lines.append(f"{label}: {name} بـ {correct} إجابات صحيحة")
+        previous = correct
+    if len(sc) > 5 and right(*sc[5]) == right(*sc[4]):
+        lines.append("في مشاركين آخرين عندهم نفس عدد الإجابات الصحيحة عند حدّ أول خمسة.")
+    lines.append("المتساوين بعدد الإجابات الصحيحة إلهم نفس المركز؛ السرعة ما بتحسم الترتيب.")
+    if first_tie:
+        r = send_html(chat, "\n".join(lines))
+    else:
+        total = get_points(chat, uid1)
+        if total: lines.append(f"رصيد الفائز في المجموعة: {total} نقطة.")
+        r = send_winner_celebration(chat, uid1, name1, s1, asked, "\n".join(lines))
     try:
         if r.get("ok") and r["result"].get("message_id"):
             tg("pinChatMessage", chat_id=chat, message_id=r["result"]["message_id"], disable_notification=True)
@@ -1822,8 +1973,12 @@ def on_poll_answer(pa):
     chat, ci = ent["chat"], ent["ci"]
     u = pa.get("user") or {}
     uid = u.get("id")
-    if not uid or ci not in (pa.get("option_ids") or []): return
-    nm = clean_full_name(u)
+    if not uid or pa.get("option_ids") != [ci]: return
+    # Telegram sends this user's display name alongside the ballot. Keep its
+    # spelling, accents and punctuation; drop invisible controls and bound length.
+    raw = " ".join((u.get("first_name") or "", u.get("last_name") or ""))
+    raw = "".join(ch for ch in raw if not unicodedata.category(ch).startswith("C"))
+    nm = " ".join(raw.split())[:72] or clean_full_name(u)
     if ent.get("dq"):  # سؤال اليوم / سؤال سريع: أول إجابة صحيحة تُعلن فوراً
         if not ent.get("first"):
             with CONTEST_LOCK:
@@ -1848,6 +2003,8 @@ def on_poll_answer(pa):
             c["fast"][uid] = c["fast"].get(uid, 0) + 1
         pts = 2 if bonus else 1
         c["scores"][uid] = c["scores"].get(uid, 0) + pts
+        correct = c.setdefault("correct", {})
+        correct[uid] = correct.get(uid, 0) + 1
         c["names"][uid] = nm
     add_points(chat, uid, nm, pts)
     add_team_points(chat, uid, pts)
@@ -1909,7 +2066,7 @@ def media_clue_command(m, q, started_by_admin=False):
         order = random.sample(range(4), 4)
         ci = order.index(correct)
         result = tg("sendPoll", chat_id=chat, question=question, options=[{"text": options[i]} for i in order],
-                    type="quiz", correct_option_ids=[ci], is_anonymous=False, open_period=30)
+                    type="quiz", correct_option_ids=[ci], is_anonymous=False, hide_results_until_closes=True, open_period=30)
         if result.get("ok"):
             POLLS[result["result"]["poll"]["id"]] = {"chat": chat, "ci": ci, "first": False, "dq": True, "until": time.monotonic()+40}
         else:
@@ -1989,27 +2146,65 @@ def quiz_explanation(question):
     note = QB.EXPLANATIONS.get(question) if QB else None
     return {"explanation": note} if note else {}
 
+from quiz_aliases import TOPIC_ALIASES
+
+_CONTEST_TOPICS = {_qn(alias): (None if category == "منوعات" else category)
+                   for category, aliases in TOPIC_ALIASES.items() for alias in aliases.split("|")}
+
+
 def contest_cat(qn):
     if not QB: return None
     for w, c in QB.CAT_WORDS.items():
-        if re.search(r"(?<![ء-ي])" + re.escape(_qn(w)) + r"(?![ء-ي])", qn): return c
+        key = r"\s+".join(re.escape(word) for word in _qn(w).split())
+        if re.search(r"(?<![ء-ي])(?:[بو])?(?:ال)?" + key + r"(?![ء-ي])", qn): return c
     return None
 
+
+def contest_stop(chat, mid, expected=None):
+    with CONTEST_LOCK:
+        state = CONTESTS.get(chat)
+        if not state or state.get("stop") or (expected is not None and state is not expected): return
+        state["stop"] = True
+    send(chat, "تم إيقاف المسابقة.", mid)
+
+
 def contest_command(m, q, adm):
-    """Returns True if handled."""
+    """Start a known pack or mixed quiz; do not silently replace an unknown theme."""
     chat = m["chat"]["id"]; mid = m["message_id"]
-    qn = _qn(q)
-    if not START_RE.search(qn): return False
+    qn = _quiz_words(q)
+    if CONTEST_STOP_RE.fullmatch(qn):
+        if adm and chat in CONTESTS: contest_stop(chat, mid)
+        return True
+    match = CONTEST_REQUEST_RE.match(qn)
+    if not match: return False
+    if chat in CONTESTS: return True
     if not adm:
-        send(chat, "المسابقات الكاملة يبدؤها مشرفو المجموعة فقط. جرّب: سؤال، أو فزورة.", mid); return True
-    if chat in CONTESTS and STOP_RE.search(qn):
-        CONTESTS[chat]["stop"] = True; send(chat, "تم إيقاف المسابقة.", mid); return True
+        activity_denied(chat, mid); return True
     if DUELS.active(chat):
         send(chat, "استنوا لحد ما يخلص تحدّي اللاعبين.", mid)
         return True
-    nm = re.search(r"(\d{1,2})", qn)
-    n = max(3, min(20, int(nm.group(1)))) if nm else 7
-    contest_start(chat, mid, n, contest_cat(qn)); return True
+    tail = qn[match.end():].strip(" ؟?!.،,:؛-«»")
+    nm = _QUIZ_COUNT.search(tail)
+    n = 7
+    if nm:
+        token = nm[0]
+        value = int(token) if token.isdecimal() and len(token) <= 10 else _QUIZ_COUNTS.get(token, 20)
+        n = max(3, min(20, value))
+    topic = (tail[:nm.start()] + " " + tail[nm.end():]) if nm else tail
+    topic = " ".join(topic.strip(" ؟?!.،,:؛-«»").split())
+    if topic not in _CONTEST_TOPICS:
+        topic = " ".join(_QUIZ_FILLER.sub(" ", topic).strip(" ؟?!.،,:؛-«»").split())
+    if topic not in _CONTEST_TOPICS and topic.startswith(("بال", "ال")):
+        unprefixed = topic[3:] if topic.startswith("بال") else topic[2:]
+        if unprefixed in _CONTEST_TOPICS: topic = unprefixed
+    cat = _CONTEST_TOPICS.get(topic)
+    if topic and topic not in _CONTEST_TOPICS and topic not in _QUIZ_MIXED:
+        # Legacy category spelling variants remain valid outside the guide.
+        cat = contest_cat(topic)
+    if topic and topic not in _CONTEST_TOPICS and topic not in _QUIZ_MIXED and not cat:
+        send(chat, "ما عرفت نوع المسابقة. جرّب: سيارات، مدن، حساب، جغرافيا، عمر، حياة، جماد، أشياء، منازل، رياضة أو طب. أو اكتب «سراج مسابقة» للمنوّعات.", mid)
+        return True
+    contest_start(chat, mid, n, cat); return True
 
 DUELS = Duels()
 
@@ -2101,8 +2296,20 @@ def duel_run(chat, match, thread_id=None, slot=None):
         TLS.thread = None
 
 ONEQ_RE = re.compile(r"(?<![\u0621-\u064A])(?:س[وؤ]ال|تحدي)(?![\u0621-\u064A])")
+_QUICK_TYPE_RE = re.compile(r"^(?:(?:بدنا|بدي|اريد|اعطيني|اعطينا|هات|ممكن)\s+)?سوال(?:\s+(?:واحد|سريع))?(?:\s+(.*))?$")
+
+
+def _quick_topic(q):
+    match = _QUICK_TYPE_RE.fullmatch(_quiz_words(q))
+    if not match or not match[1]: return None, False
+    topic = re.sub(r"^(?:(?:في|عن|حول|بموضوع)\s+|بال|ال)", "", match[1]).strip()
+    cat = _CONTEST_TOPICS.get(topic)
+    if not cat: cat = contest_cat(topic)
+    return cat, bool(topic and topic not in _QUIZ_MIXED and topic not in _CONTEST_TOPICS)
+
+
 def oneq_command(m, q):
-    """سؤال سريع واحد، متاح للجميع."""
+    """سؤال سريع واحد: يبدأه مشرف المجموعة، والكل يجاوب."""
     chat = m["chat"]["id"]; mid = m["message_id"]
     if not QB: return False
     qn = _qn(q)
@@ -2110,13 +2317,18 @@ def oneq_command(m, q):
     if chat in CONTESTS: return False
     if not allowed(chat, "oneq", 4):
         send(chat, "كثرت الأسئلة بوقت قصير. استنوا شوي وارجعوا.", mid); return True
-    cat = contest_cat(qn)
+    cat, unknown = _quick_topic(q)
+    if unknown and not cat:
+        send(chat, "ما عرفت موضوع السؤال. جرّب «سراج سؤال بالجغرافيا» أو «سراج سؤال عشوائي».", mid)
+        return True
+    if not cat and not _QUICK_TYPE_RE.fullmatch(_quiz_words(q)): cat = contest_cat(qn)
     bank = QB.CATS.get(cat, QB.ALL_Q) if cat else QB.ALL_Q
     (q2, opts, ci), = QUESTION_ROTATION.choose(chat, bank, categories=None if cat else Q_CATEGORIES)
     order = list(range(4)); random.shuffle(order)
     o2 = [opts[k] for k in order]; ci2 = order.index(ci)
-    r = tg("sendPoll", chat_id=chat, question="سؤال سريع: " + q2, options=[{"text": option} for option in o2], type="quiz",
-           correct_option_ids=[ci2], is_anonymous=False, open_period=60, **quiz_explanation(q2))
+    label = f"سؤال سريع ({cat}): " if cat else "سؤال سريع: "
+    r = tg("sendPoll", chat_id=chat, question=label + q2, options=[{"text": option} for option in o2], type="quiz",
+           correct_option_ids=[ci2], is_anonymous=False, hide_results_until_closes=True, open_period=60, **quiz_explanation(q2))
     if r.get("ok"):
         _quiz_stat(chat, "quick", "cat:" + (cat or "منوعات"))
         POLLS[r["result"]["poll"]["id"]] = {"chat": chat, "ci": ci2, "first": False, "dq": True, "until": time.monotonic() + 75}
@@ -2553,7 +2765,7 @@ NUDGE_OFF_RE = re.compile(r"(وقف|اوقف|طفي|عطل|الغ|الغي|بط�
 NUDGE_ON_RE = re.compile(r"(شغل|فعل|رجع|ارجع).*(نكز|المنكز)")
 HELP_RE = re.compile(r"(?<![\u0621-\u064A])(اوامر|الاوامر|الأوامر|شو بتعمل|شو بتعرف تعمل|مميزات|خدماتك)(?![\u0621-\u064A])")
 HELP_TEXT = ("أنا سراج. هاي أهم خدماتي:\n"
-             "- المسابقات: «مسابقة 10» للمشرفين، ومع فئة مثل «مسابقة دينية 8». أسرع إجابة صحيحة بكل سؤال نقطتين.\n"
+             "- المسابقات: «مسابقة 10» للمشرفين، ومع فئة مثل «مسابقة دينية 8». ترتيب الفائزين حسب عدد الإجابات الصحيحة، مش السرعة.\n"
              "- سؤال سريع: المشرف بيكتب «سراج سؤال»، والكل بقدر يجاوب.\n"
              "- فزورة: المشرف بيفتحها بـ «سراج فزورة»، وأول جواب صحيح بيكسب نقطة.\n"
              "- نكتة: اكتب «نكتة» وبسمعك واحدة.\n"
@@ -2563,7 +2775,7 @@ HELP_TEXT = ("أنا سراج. هاي أهم خدماتي:\n"
              "- القرآن: «بدي سورة الكهف» أو «آية الكرسي» صوت بتلاوة العفاسي.\n"
              "- الأخبار: اسألني «شو آخر الأخبار؟».\n"
              "- المشرف بيفتح تحدّي لما يردّ على رسالة لاعب ويكتب «سراج تحدي». القبول للمتحدّى.\n"
-             "- باقات الأسئلة: «سراج مسابقة أمثالنا» أو «سراج سؤال مدن فلسطين» أو «سراج مسابقة ديربي الكورة».\n"
+             "- المشرف بقدر يحدد الموضوع: «سراج أريد مسابقة في الحساب» أو «سراج مسابقة سيارات». كمان في مدن، جغرافيا، عمر، حياة، جماد، أشياء ومنازل. أثناء المسابقة سراج ما بيرد على النداء، والجواب من الاستطلاع.\n"
              "- دوري الفرق: المشرف بيفعّله، واللاعب بختار «سراج فريق الزيتون» أو «سراج فريق البحر».\n"
              "- المشرف بيفتح جولة وسائط بـ «سراج سؤال صورة» أو «سراج سؤال صوت».\n"
              "- بعد الجولة، اكتب «سراج إعادة السؤال» للمراجعة بدون نقاط.\n"
