@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from concurrent.futures import ThreadPoolExecutor
 from collections import OrderedDict
 import requests, sys
+from admin_respect import AdminReplyContext, NAMED as ADMIN_NAMED, PREFERENCE_COMMANDS, admin_opener, directly_addressed, safe_display_name
 from audio_catalog import CATALOG
 from outbound import SendGate
 from round_guard import RoundGuard
@@ -189,12 +190,12 @@ PEND = {}; PEND_LOCK = threading.Lock(); LAST_FLUSH = [time.time()]
 PEND_PROFILES = {}; PEND_STATUS = {}
 ACTIVITY_FLUSH_SECONDS = 14400
 
-def ucmd(*args, checked=False):
+def ucmd(*args, checked=False, request_timeout=8):
     if not (UP_URL and UP_TOK):
         if checked: raise RuntimeError("datastore unavailable")
         return None
     try:
-        r = requests.post(UP_URL, headers={"Authorization": f"Bearer {UP_TOK}"}, json=[str(a) for a in args], timeout=8)
+        r = requests.post(UP_URL, headers={"Authorization": f"Bearer {UP_TOK}"}, json=[str(a) for a in args], timeout=request_timeout)
         data = r.json()
         if checked and (not r.ok or "error" in data or "result" not in data):
             raise RuntimeError("datastore read failed")
@@ -399,12 +400,12 @@ def _telegram_result(method, chat, call):
                 SEND_GATE.backoff((j.get("parameters") or {}).get("retry_after"))
     return j
 
-def tg(method, **kw):
+def tg(method, *, request_timeout=60, **kw):
     try:
         th = getattr(TLS, "thread", None)
         if th and method in ("sendMessage", "sendChatAction", "sendVideo", "sendAudio", "sendDocument", "sendPoll", "sendAnimation") and "message_thread_id" not in kw:
             kw["message_thread_id"] = th
-        j = _telegram_result(method, kw.get("chat_id"), lambda: requests.post(f"{API}/{method}", json=kw, timeout=60))
+        j = _telegram_result(method, kw.get("chat_id"), lambda: requests.post(f"{API}/{method}", json=kw, timeout=request_timeout))
         if j.get("suppressed"): return j
         if not j.get("ok") and method.startswith("send"):
             print("tg fail", method, kw.get("chat_id"), j.get("error_code"), j.get("description"))
@@ -415,7 +416,86 @@ def tg(method, **kw):
     except Exception as e:
         print("tg err", method, e); return {}
 
+ADMIN_RESPECT_LAST = OrderedDict()
+
+
+def _respect_profile(ctx):
+    if ctx.member_checked: return ctx.profile
+    ctx.member_checked = True
+    # This check adds no privileges and does not use the legacy admin cache or
+    # owner shortcut. At most one check per addressed message, even on failure.
+    try:
+        response = tg('getChatMember', chat_id=ctx.chat, user_id=ctx.sender, request_timeout=2.5)
+        result = (response.get('result') or {}) if response.get('ok') else {}
+        profile = result.get('user') or {}
+        if (result.get('status') in ('administrator', 'creator')
+                and type(profile.get('id')) is int and profile['id'] == ctx.sender
+                and profile.get('is_bot') is False):
+            ctx.profile = profile
+    except (AttributeError, TypeError, ValueError):
+        pass
+    return ctx.profile
+
+
+def _admin_form_key(ctx):
+    return f'siraj:admin-form:{ctx.chat}:{ctx.sender}'
+
+
+def _admin_form_command(ctx, q):
+    choice = PREFERENCE_COMMANDS.get(_qn(q).strip(' ؟?!.،'))
+    if choice is None or ctx is None or _ordinary_reply_paused('sendMessage', ctx.chat): return False
+    if _respect_profile(ctx) is None:
+        ctx.decorated = True
+        send(ctx.chat,'تغيير الصيغة للمشرفين اللي بقدر أتحقّق من صلاحيتهم.',ctx.mid)
+        return True
+    if _ordinary_reply_paused('sendMessage', ctx.chat): return True
+    ctx.decorated = True  # confirm the choice exactly once, without a second lookup
+    try:
+        key = _admin_form_key(ctx)
+        if choice == 'neutral':
+            ok = ucmd('DEL',key,checked=True,request_timeout=2) in (0,1)
+        else:
+            ok = ucmd('SET',key,choice,'EX',365*24*3600,checked=True,request_timeout=2) == 'OK'
+    except Exception:
+        ok = False
+    label = {'m':'المذكّر','f':'المؤنّث','neutral':'المحايدة'}[choice]
+    send(ctx.chat, f'تم. رح أستخدم الصيغة {label} معك بهالمجموعة.' if ok else
+         'ما قدرت أتأكد إن اختيارك انحفظ. جرّب مرة ثانية بعد شوي.', ctx.mid)
+    return True
+
+
+def _respect_admin_reply(chat, text, reply_to):
+    ctx = getattr(TLS, 'admin_reply_context', None)
+    if (ctx is None or ctx.decorated or (chat, reply_to) != (ctx.chat, ctx.mid)
+            or not text or _ordinary_reply_paused('sendMessage', chat)):
+        return text
+    ctx.decorated = True
+    profile = _respect_profile(ctx)
+    if profile is None or _ordinary_reply_paused('sendMessage', chat): return text
+    name = safe_display_name(profile)
+    # Only this self-service key can select the form. Legacy chat inference and
+    # stored gender guesses are intentionally not used for the new honorific.
+    try: preference = ucmd('GET', _admin_form_key(ctx), checked=True, request_timeout=2)
+    except Exception: preference = None
+    if preference not in ('m','f'): preference = None
+    # Rotate per administrator and group without storing a profile or name.
+    key = (chat, ctx.sender)
+    with LOCK:
+        last = ADMIN_RESPECT_LAST.pop(key, None)
+        index = random.choice([i for i in range(len(ADMIN_NAMED)) if i != last])
+        ADMIN_RESPECT_LAST[key] = index
+        while len(ADMIN_RESPECT_LAST) > 2000: ADMIN_RESPECT_LAST.popitem(last=False)
+    opener = admin_opener(index, name, preference)
+    if ctx.bare:
+        return opener + {'m':' تفضّل.', 'f':' تفضّلي.'}.get(preference, ' أنا معك.')
+    # Avoid sending the old first-meeting greeting alongside the new one.
+    first_hello = f'أهلاً يا {ctx.original_first}، '
+    if ctx.original_first and text.startswith(first_hello): text = text[len(first_hello):]
+    return opener + ' ' + text if text else opener
+
+
 def send(chat, text, reply_to=None, markup=None):
+    text = _respect_admin_reply(chat, text, reply_to)
     kw = dict(chat_id=chat, text=(noemo(text) or text)[:4000])
     if reply_to: kw["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
     if markup: kw["reply_markup"] = markup
@@ -1416,17 +1496,30 @@ def on_message(m):
             return
     if not allowed(chat, "msg", 300, 300): return  # anti-abuse ceiling only, never blocks normal chat
     previous = getattr(TLS, "ordinary_reply_chat", None)
+    previous_admin = getattr(TLS, 'admin_reply_context', None)
     TLS.ordinary_reply_chat = chat if group else None
+    TLS.admin_reply_context = None
     try:
+        sender = m.get('from') or {}
+        if (group and not m.get('sender_chat') and not m.get('is_automatic_forward') and not is_forward(m)
+                and type(uid) is int and uid > 0 and sender.get('is_bot') is not True and uid != OWNER_ID
+                and directly_addressed(m, text, NAME_WORDS, BOT_USERNAME, BOT_ID)):
+            TLS.admin_reply_context = AdminReplyContext(chat, mid, uid, clean_name(sender.get('first_name')))
         return _reply_to_addressed_message(m, text, q)
     finally:
+        TLS.admin_reply_context = previous_admin
         TLS.ordinary_reply_chat = previous
 
 
 def _reply_to_addressed_message(m, text, q):
     chat = m["chat"]["id"]; mid = m["message_id"]
     developer = is_verified_developer(m.get("from") or {}) and not m.get("sender_chat")
+    ctx = getattr(TLS, 'admin_reply_context', None)
+    if ctx is not None and _admin_form_command(ctx, q): return
+    if ((m.get('sender_chat') or {}).get('id') == chat and _qn(q).strip(' ؟?!.،') in PREFERENCE_COMMANDS):
+        return send(chat,'لاختيار الصيغة، خاطبني من حسابك الشخصي مش كمشرف مجهول.',mid)
     if (not q and any(w.lower() in text.lower() for w in NAME_WORDS + ["@" + BOT_USERNAME])) or (developer and _quiz_words(q) in {"", "هلا", "مرحبا", "اهلين", "السلام عليكم", "سلام"}):
+        if ctx is not None: ctx.bare = True
         return send(chat, OWNER_GREETING if developer else bare_name_greeting(chat), mid)
     uid = m.get("from", {}).get("id", 0)
     adm = m["chat"]["type"] in ("group", "supergroup") and is_admin(chat, uid, m)
