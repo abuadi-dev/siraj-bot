@@ -63,6 +63,20 @@ _raw_open = os.environ.get('SIRAJ_TEMP_OPEN_GROUP','0').strip()
 OPEN_GROUP = int(_raw_open) if _raw_open.lstrip('-').isdigit() and _raw_open.startswith('-') else 0
 PRIVATE_NOTICE = 'للأسف هذا البوت خاص. إذا بدك اياه تواصل مع مالكه: @Oday2029'
 
+# The owner limited Siraj on 1 Jan: only his own chats get answers, scheduled posts,
+# games and reactions. Being added to any other group must change nothing, whoever added him.
+# Default is those three chats; SIRAJ_GROUPS overrides it ("*" opens every group, for the tests).
+OWNER_GROUPS_DEFAULT = {-1002897504659, -1002161571875, -1003302826527}  # غزة تجمعنا, rasael2024, مشرفين أخبار المساعدات
+_raw_groups = os.environ.get("SIRAJ_GROUPS", "").strip()
+if _raw_groups == "*":
+    OWNER_GROUPS = None
+else:
+    OWNER_GROUPS = {int(x) for x in _raw_groups.replace(" ", "").split(",") if x.lstrip("-").isdigit()} or set(OWNER_GROUPS_DEFAULT)
+def _is_owner_group(chat):
+    if OWNER_GROUPS is None: return True
+    try: return int(chat) in OWNER_GROUPS
+    except (TypeError, ValueError): return False
+
 
 def private_notice_once(uid):
     """One polite notice per stranger, then silence forever."""
@@ -1568,6 +1582,8 @@ def kb(rows):
     return {"inline_keyboard": [[dict(b, text=noemo(b["text"])) for b in r] for r in rows]}
 
 def on_callback(cq):
+    _cb_chat = ((cq.get("message") or {}).get("chat") or {}).get("id")
+    if _cb_chat is not None and _cb_chat < 0 and not _is_owner_group(_cb_chat): return
     if sub_callback(cq): return
     if guide_callback(cq): return
     if duel_callback(cq): return
@@ -2262,6 +2278,7 @@ def on_member(cmu):
             except Exception: pass
         return
     if c["type"] not in ("group", "supergroup"): return
+    if not _is_owner_group(c["id"]): return
     old = cmu.get("old_chat_member", {}).get("status"); new = cmu.get("new_chat_member", {}).get("status")
     fr = cmu.get("from", {})
     if new in ("member", "administrator") and old in ("left", "kicked", None):
@@ -2495,6 +2512,7 @@ def _on_message_with_reply_context(m):
     if OWNER_ID and m.get("from", {}).get("id") == OWNER_ID and (_st := (m.get("text") or "").strip().lower().split("@")[0].strip()) and (_st in ("/stats", "stats/") or (_st == "stats" and m["chat"]["type"] == "private")):
         return send_long(chat, stats_text())
     if m["chat"]["type"] in ("group", "supergroup"):
+        if not _is_owner_group(chat): return  # owner's rule: other groups stay completely silent
         try: remember_all(m)
         except Exception as e: print("remember err", e)
         try: count_msg(m)
@@ -3279,6 +3297,7 @@ def on_poll_answer(pa):
         try: ent = POLLS.setdefault(pid, dict(json.loads(raw), restored_daily=True, until=time.monotonic() + 2 * 86400))
         except (TypeError, ValueError): return
     chat, ci = ent["chat"], ent["ci"]
+    if not _is_owner_group(chat): return
     u = pa.get("user") or {}
     uid = u.get("id")
     if not uid or pa.get("option_ids") != [ci]: return
@@ -3832,7 +3851,7 @@ def active_groups():
     for i in range(0, len(groups) - 1, 2):
         try: d = json.loads(groups[i + 1])
         except Exception: continue
-        if d.get("active", True): out.append(groups[i])
+        if d.get("active", True) and _is_owner_group(groups[i]): out.append(groups[i])
     return out
 
 def group_active_today(chat):
