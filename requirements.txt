@@ -3,3 +3,5 @@ yt-dlp
 pillow
 arabic-reshaper
 python-bidi
+redis==6.4.0
+hijridate==2.6.0
