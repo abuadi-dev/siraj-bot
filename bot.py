@@ -1,4 +1,4 @@
-import os, re, json, time, random, tempfile, threading, glob, signal, base64, hashlib, hmac
+import os, re, json, time, random, tempfile, threading, queue, glob, signal, base64, hashlib, hmac
 import datetime, html as _html, unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from concurrent.futures import ThreadPoolExecutor
@@ -8,7 +8,9 @@ from admin_respect import AdminReplyContext, NAMED as ADMIN_NAMED, PREFERENCE_CO
 from audio_catalog import CATALOG
 from outbound import SendGate
 from round_guard import RoundGuard
+from gaza_places import GAZA_PRIDE, place_context, asked_about_place
 import start_guide
+import hijri_calendar
 from media_clues import AUDIO as AUDIO_CLUES, PICTURES as PHOTO_CLUES, image_clue
 from duel import Duels
 from question_rotate import Rotation, question_id
@@ -27,8 +29,57 @@ except Exception: pass
 TOKEN = os.environ["BOT_TOKEN"]
 SECRET = os.environ.get("HOOK_SECRET", "siraj")
 GEMINI = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_BACKUP = os.environ.get("GEMINI_API_KEY_BACKUP", "").strip()
+KEY_COOL = {}
+KEY_COOL_SECONDS = 900
+
+def gemini_keys():
+    out = []
+    for k in (GEMINI.strip(), GEMINI_BACKUP):
+        if k and k not in out: out.append(k)
+    return out
+
+def ordered_gemini_keys():
+    keys = gemini_keys(); now = time.time()
+    return [k for k in keys if KEY_COOL.get(k, 0) <= now] + [k for k in keys if KEY_COOL.get(k, 0) > now]
+
+def current_gemini_key():
+    keys = ordered_gemini_keys()
+    return keys[0] if keys else ""
 UP_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
 UP_TOK = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
+from temporary_store import configured_client, run as run_temporary_redis
+from temporary_pilot_gate import PilotGate, admits_fresh_group_update
+_TEMP_MODE = os.environ.get("SIRAJ_TEMP_MODE")
+if os.environ.get("RAILWAY_ENVIRONMENT_ID") and _TEMP_MODE not in ("isolated-pilot", "temporary-group-launch"):
+    raise RuntimeError("This candidate is for an isolated Railway pilot only")
+PILOT_GATE = PilotGate(os.environ.get("SIRAJ_PRIVATE_TEST_GROUP_ID", ""), sender=1700794283) if _TEMP_MODE == "isolated-pilot" else None
+TEMP_GROUP_LAUNCH = _TEMP_MODE == "temporary-group-launch"
+TEMP_WEBHOOK_GUARD = TEMP_GROUP_LAUNCH or PILOT_GATE is not None
+TEMP_FRESH_SINCE = int(os.environ.get('SIRAJ_TEMP_BASELINE_SINCE') or str(int(time.time()) + 1)) if TEMP_GROUP_LAUNCH else 0
+TEMP_REPLY_EXPERIENCE_TEST_CHAT = int(os.environ.get('SIRAJ_TEMP_REPLY_TEST_CHAT','0'))
+TEMP_ACCURACY_TEST_CHAT = int(os.environ.get('SIRAJ_TEMP_ACCURACY_TEST_CHAT','0'))
+_raw_open = os.environ.get('SIRAJ_TEMP_OPEN_GROUP','0').strip()
+OPEN_GROUP = int(_raw_open) if _raw_open.lstrip('-').isdigit() and _raw_open.startswith('-') else 0
+PRIVATE_NOTICE = 'للأسف هذا البوت خاص. إذا بدك اياه تواصل مع مالكه: @Oday2029'
+
+
+def private_notice_once(uid):
+    """One polite notice per stranger, then silence forever."""
+    if not uid: return False
+    try: return ucmd('SET', f'siraj:privatenotice:{uid}', '1', 'NX', checked=True) == 'OK'
+    except Exception: return False
+def temp_accuracy(chat):
+    return TEMP_GROUP_LAUNCH and (not TEMP_ACCURACY_TEST_CHAT or chat == TEMP_ACCURACY_TEST_CHAT)
+def temp_reply_experience(chat):
+    return TEMP_GROUP_LAUNCH and (not TEMP_REPLY_EXPERIENCE_TEST_CHAT or chat == TEMP_REPLY_EXPERIENCE_TEST_CHAT)
+PRIVATE_HOOK_HEADER = os.environ.get("SIRAJ_PRIVATE_HOOK_HEADER", "")
+TCP_STORE = configured_client(os.environ.get("SIRAJ_TEMP_REDIS_URL", ""))
+if TCP_STORE is not None and (UP_URL or UP_TOK):
+    raise RuntimeError("Temporary Redis cannot be configured alongside production Redis settings")
+
+def has_datastore(): return TCP_STORE is not None or bool(UP_URL and UP_TOK)
+
 NAME_WORDS = ["سراج", "سِراج", "siraj", "seraj"]
 API = f"https://api.telegram.org/bot{TOKEN}"
 BOT_USERNAME = ""
@@ -39,6 +90,7 @@ HIST = {}    # (chat_id, user_id) -> recent turns (in-process fallback cache)
 MEM_TTL = 30 * 24 * 3600  # ~30 days
 
 def uget(key):
+    if TCP_STORE is not None: return ucmd("GET", key)
     if not (UP_URL and UP_TOK): return None
     try:
         r = requests.get(f"{UP_URL}/get/{requests.utils.quote(key, safe='')}",
@@ -48,6 +100,7 @@ def uget(key):
         print("uget err", e); return None
 
 def uset(key, val, ex=MEM_TTL):
+    if TCP_STORE is not None: return ucmd("SET", key, val, "EX", ex)
     if not (UP_URL and UP_TOK): return
     try:
         requests.post(UP_URL, headers={"Authorization": f"Bearer {UP_TOK}"},
@@ -108,24 +161,68 @@ def clean_name(raw):
             return w
     return words[0] if words else ""
 
-BADSEG_RE = re.compile(r"[إاأ]يش\s*بد[ّ]?[كك]ي?|شو\s*بد[ّ]?[كك]ي?|بالخدمة|بخدمتك|بخدمتكِ|لخدمتك|لأخدمك|حاضر ?ل|أقدملك|تشرّفت|شرّفني|يا غالي|يا غالية|جاهز لأي|جاهزة لأي|لأي إشي|لأي اشي|بتطلب مني|بتطلبي مني|بتحتاج أي|بتحتاجي أي")
+# Diminutive/endearment vocatives the owner banned: drop the phrase, keep the sentence.
+AFFECTION_RE = re.compile(r"(^|[\s،,.!؟\n])يا\s+(?:بنت\s+الأصول|ابن\s+الأصول|بنت\s+أبوها|ابن\s+أبوه|بنت\s+الناس|ابن\s+الناس"
+                          r"|غالي|غالية|قلبي|روحي|عيوني|قمر|عسل|حلو|حلوة)\s*[،,]?\s*")
+BADSEG_RE = re.compile(r"[إاأ]يش\s*بد[ّ]?[كك]ي?|شو\s*بد[ّ]?[كك]ي?|بالخدمة|بخدمتك|بخدمتكِ|لخدمتك|لأخدمك|حاضر ?ل|أقدملك|تشرّفت|شرّفني|يا غالي|يا غالية|جاهز لأي|جاهزة لأي|لأي إشي|لأي اشي|بتطلب مني|بتطلبي مني|بتحتاج أي|بتحتاجي أي|إذا بدك أي إشي|إذا احتجت أي إشي|أنا جاهز ومعاك|[أا]خدمك|نخدمك|بأي خدمة|كيف بقدر أساعدك|بقدر أساعدك بشي|أساعدك بأي شي|تحت أمرك")
 PLACE_RE = re.compile(r"فلسطين|القدس|غزة|الضفة|الوطن|وطننا|بلادنا|بلدنا|الحبيبة|الاحتلال")
+# Bare «أمرك» / «أبشر» are empty evasions the owner banned; they must not stand as a reply.
+EMPTY_EVASION_RE = re.compile(r"^(?:أمرك|امرك|أبشر|ابشر)[\s.!،\u061F]*$")
 
-def clean_reply(t, first, nm="", place_ok=False):
+def _name_in_fragment(nm, frag):
+    """True when a piece of text carries the person's name (Latin or Arabic), decorations ignored."""
+    f = _norm(EMOJI_RE.sub(" ", frag or ""))
+    for tok in re.split(r"[^\w\u0621-\u064A]+", nm or ""):
+        if len(tok) >= 3 and _norm(tok) in f:
+            return True
+    return False
+
+MARKET_PHRASE_RE = re.compile(r"\s*(?:ب?نص|ب?وسط)\s+(?:سوق|السوق)\s*")
+
+def strip_market_phrase(t):
+    """Members tease «نص السوق انسرق»; the owner wants that fixation gone from every outgoing text."""
+    if not t: return t
+    out = MARKET_PHRASE_RE.sub(" ", t)
+    if out == t: return t
+    out = re.sub(r"\s+([.!\u061F،,])", r"\1", out)
+    return re.sub(r"[ \t]{2,}", " ", out).strip()
+
+def clean_reply(t, first, nm="", place_ok=False, *, on_empty=None):
     t = EMOJI_RE.sub("", t or "")
+    t = strip_market_phrase(t)
     t = re.sub(r"يا\s*(?:أختي|اختي|أخي|اخي|أخوي|اخوي|أخويا|اخويا|أخت|اخت|أخ|اخ)(?![\u0621-\u064A])[،,]?\s*", "", t)
     segs = [s for s in re.split(r"(?<=[.!؟?\n])\s+", t)
-            if not BADSEG_RE.search(s) and (place_ok or not PLACE_RE.search(s))]
+            if not BADSEG_RE.search(s) and not EMPTY_EVASION_RE.match(s.strip())
+            and (place_ok or not PLACE_RE.search(s))]
     t = " ".join(segs).strip()
     # always strip the model's own leading greeting/self-intro; the first reply gets our canonical greeting prepended
     t = GREET_RE.sub("", t)
     t = re.sub(r"^أنا سراج[،،. ]*", "", t)
     t = re.sub(r"^[\s،،.]+", "", t)
+    t = AFFECTION_RE.sub(lambda m: m.group(1), t)
+    if nm:
+        tail = re.compile(r"[،,]?\s*يا\s+([^.!؟\n]{1,60}?)\s*([.!؟]?)$")
+        m = tail.search(t)
+        if m and _name_in_fragment(nm, m.group(1)):
+            t = (t[:m.start()] + (m.group(2) or "")).strip()
+            t = re.sub(r"\s+([.!\u061F])", r"\1", t)
     if not first and nm:
         t = re.sub(r"يا " + re.escape(nm) + r"(?![\u0621-\u064A])[،،]?", "", t)
         t = re.sub(r"^[\s،،.]+", "", t)
+        t = re.sub(r"\s+([.!\u061F])", r"\1", t)
+    if nm:
+        # «... واحتمال المطر 73%، يا EYAD.» — a greeting name glued to the end reads as broken plumbing.
+        tail = re.compile(r"[،,]?\s*يا\s+([^.!؟\n]{1,60}?)\s*([.!؟]?)$")
+        m = tail.search(t)
+        if m and _name_in_fragment(nm, m.group(1)):
+            t = (t[:m.start()] + (m.group(2) or "")).strip()
+            t = re.sub(r"\s+([.!\u061F])", r"\1", t)
+    # Never leave a dangling Arabic comma: «مظبوط،.» and «يسعد قلبك،.» both reached the group.
+    t = re.sub(r"[،,]\s*([.!؟])", r"\1", t)
+    t = re.sub(r"([،,])\s*[،,]+", r"\1", t)
+    t = re.sub(r"[،,]\s*$", ".", t)
     t = re.sub(r"[ \t]{2,}", " ", t).strip()
-    return t or random.choice(ACKS["ok"])
+    return t or (on_empty if on_empty is not None else random.choice(ACKS["ok"]))
 
 _W = "ء-ي\u064B-\u0652"
 _B = r"(?<![" + _W + r"])"
@@ -146,14 +243,94 @@ def masc(t):
     t = re.sub(_B + "(" + "|".join(sorted(_VERBS_F, key=len, reverse=True)) + ")" + _E, lambda m: _VERBS_F[m.group(1)], t)
     return kas(t)
 
-def finalize_reply(chat, uid, nm, t, first, place_ok=False):
+# ---------- other-member name guard ----------
+# A reply must never pull another member's name in: the model once answered one person with
+# a different member's name (group message 535107). Only names that look like an address
+# (start of the text or of a clause) are removed, and common names used in real answers
+# (religion, history, places) are never touched.
+NAME_GUARD_SAFE = set("""محمد أحمد عمر عمرو علي عثمان حسن حسين خالد يوسف إبراهيم موسى عيسى مريم فاطمة عائشة خديجة زينب
+سليمان داود نوح آدم يحيى زكريا يعقوب إسحاق إسماعيل هارون صالح لوط يونس أيوب شعيب هود إدريس لقمان طالوت
+بلال حمزة زيد أنس سلمان طلحة الزبير عمران مالك صلاح طارق سعد سعيد ناصر جمال محمود مصطفى زياد معاذ أسامة
+حذيفة عمار مقداد عباس رشيد كريم أمين منصور فادي رامي سامر وليد نبيل عادل عاطف ماهر بسام غسان عدنان
+غزة فلسطين القدس النصيرات رفح خانيونس جباليا الشجاعية البلح حانون لاهيا المغازي البريج دير معان خان
+الله رسول القرآن إسلام مسلم إيمان نور قمر شمس ورد عسل سما فرح أمل سندس رزان لمى دعاء آية إسراء""".split())
+NAME_GUARD_CACHE = {}
+NAME_GUARD_TTL = 300
+NAME_GUARD_LEAD = r"(^|[\s\u060C,.:!\u061F\n])"
+
+def _member_names(chat):
+    """uid -> name tokens, from the per-group profile hash (cached for a few minutes)."""
+    now = time.time()
+    hit = NAME_GUARD_CACHE.get(chat)
+    if hit and now - hit[0] < NAME_GUARD_TTL:
+        return hit[1]
+    names = {}
+    try:
+        raw = ucmd("HGETALL", f"siraj:pu:{chat}") or []
+    except Exception:
+        raw = []
+    for i in range(0, len(raw) - 1, 2):
+        try:
+            d = json.loads(raw[i + 1])
+        except Exception:
+            continue
+        full = clean_full_name({"first_name": d.get("name") or ""})
+        toks = {w for w in full.split() if len(w) >= 4 and w not in ("أبو", "ابو", "أم", "ام")}
+        if len(full) >= 4:
+            toks.add(full)
+        if toks:
+            names[str(raw[i])] = toks
+    NAME_GUARD_CACHE[chat] = (now, names)
+    return names
+
+def strip_other_names(chat, uid, text, src=""):
+    """Drop another member's name from a group reply unless this person named them first."""
+    if not text or not str(chat).startswith("-"):
+        return text
+    names = _member_names(chat)
+    if not names:
+        return text
+    mine = names.get(str(uid), set())
+    src_n = _norm(src or "")
+    out = text
+    for other, toks in names.items():
+        if other == str(uid):
+            continue
+        for nm in sorted(toks - mine, key=len, reverse=True):
+            if len(nm) < 4 or nm in NAME_GUARD_SAFE:
+                continue
+            nm_n = _norm(nm)
+            if nm_n and nm_n in src_n:
+                continue  # the person we are answering wrote that name themselves
+            body = re.escape(nm) + r"(?![\w\u0621-\u064A])(?!\s*(?:بن|ابن|أبو|ابو))"
+            # vocative anywhere, and a bare name only at the start of the text or of a clause
+            out = re.sub(r"يا\s+" + body + r"\s*", "", out)
+            out = re.sub(r"(^|[\u060C,.:!\u061F\n])\s*" + body, lambda m: m.group(1), out)
+    if out == text:
+        return text
+    out = re.sub(r"\s+([.!\u061F\u060C,])", r"\1", out)
+    out = re.sub(r"([\u060C,])(?=\S)", r"\1 ", out)
+    out = re.sub(r"\s{2,}", " ", out).strip()
+    out = re.sub(r"[\u060C,]\s*([.!\u061F])", r"\1", out)
+    out = re.sub(r"[\u060C,]\s*$", ".", out)
+    out = re.sub(r"^[\s\u060C,.]+", "", out)
+    return out.strip()
+
+def finalize_reply(chat, uid, nm, t, first, place_ok=False, *, add_name=True, on_empty=None, src=""):
     """First answer to this person in this group: greet 'أهلاً يا <name>،'; later: no greeting, no name."""
-    t = clean_reply(t, first, nm, place_ok)
+    t = clean_reply(t, first, nm, place_ok, on_empty=on_empty)
+    t = strip_other_names(chat, uid, t, src)
+    if not t:
+        t = on_empty if on_empty is not None else random.choice(ACKS["ok"])
     if first and nm:
         MET.add((chat, uid)); uset(met_key(chat, uid), "1")
-        t = f"أهلاً يا {nm}، " + t
+        if add_name: t = f"أهلاً يا {nm}، " + t
     return t
 
+NO_FEATURE_PROMISES = (" وممنوع توعد بإيقاف أو تعطيل أي خدمة من عندك (مسابقات، أذان، تنبيهات، منشورات): "
+                      "هالخدمات قرار المالك وحده. وإذا حدا طلب منك توقف شي، قول بجملة قصيرة إنه قرار المالك، "
+                      "وممنوع تقول إنك بلّغته أو نقلت طلبه أو وصّلته، لأنه ما في شي بيوصل منك للمالك. "
+                      "وما تحلف وما تقول «نهائياً».")
 SYSTEM = ("أنت سراج، شخصية جدّية ومحترمة وخدومة بتكون مع الناس بالجروب. بتحكي دايماً بلغة عربية بسيطة وواضحة قريبة من الفصحى المبسطة، مع لمسات غزاوية خفيفة جداً فقط (زي: إيش، هسا، دغري، منيح، يا زلمة)، بدون لهجة ثقيلة وبدون تقليد كاريكاتيري. ممنوع منعاً باتاً الكشكشة: أي كلمة بتنتهي بـ «كي» أو «ـكِ» للمخاطبة (زي يسلمكي، بلزمكي، عندكي، بدّكي، إلكي، عليكي)؛ استعمل دايماً «ك» العادية (يسلمك، عندك، بدك، عليك).  "
           "استعمل مفردات غزاوية طبيعية زي: إيش (بدل شو)، هسا (بدل هلأ)، دغري، كيفك، بدي، مش، ليش، كتير، منيح، هيك، لسا، بكرة، قدّيش، إشي، يا زلمة، يا ريت، على راسي، ولا يهمك، تكرم. اختار الكلمة الغزاوية لما تكون طبيعية، وما تحشر كلمات بالغصب. "
           "ممنوع كلمات مصرية زي: ازاي، عايز، دلوقتي، ده، دي، كده، إيه، قوي. وممنوع الفصحى الرسمية. "
@@ -161,9 +338,17 @@ SYSTEM = ("أنت سراج، شخصية جدّية ومحترمة وخدومة �
           "ممنوع المحتوى الجنسي أو المسيء. بتفيد الناس: معلومات، نصايح، قصص، ألغاز. بس ما تذكر القصص أو الأغاني أو النكت أو الألعاب ولا تعرضها من عندك أبداً: احكي عنها بس إذا الشخص سأل عنها أو طلبها صراحة. "
           "ما تخترع حقائق مؤكدة (أرقام وأحداث وأخبار)، بس بأسئلة التخمين والرأي والعمر والشكل والتقدير خمّن دايماً بثقة، وممنوع تقول «ما بعرف». اسم الشخص استعمله بس بأول رد عليه (التحية)، وبعدها ممنوع تذكر اسمه نهائياً. ممنوع الألقاب والكُنى والمجاملة والتملّق وكلمات التدليل زي «يا بنت أبوها». وممنوع تعرّف عن حالك أو تقول «أنا سراج» بعد أول رد للشخص. وخلّي ردك على اللي انسأل، مباشر وقصير. "
           "إنت سراج: بتحكي عن حالك دائماً بصيغة الذكر. وبتخاطب بصيغة المذكر دايماً، وإذا ذكر [المتحدث] صراحة إنها أنثى استعمل صيغة المؤنث بدون أي كشكشة (بدون «كي» بآخر الكلمة). "
-          "ممنوع تقول عن حالك إنك بوت أو ذكاء اصطناعي أو برنامج أو نموذج لغوي، احكي دايماً كسراج. وإذا حدا سألك بجد إذا إنت بوت، لا تنفي ولا تأكد: جاوب بهدوء وغيّر الموضوع (مثلاً «أنا سراج.»)، وما تدّعي إنك إنسان حقيقي. "
+          "ممنوع تقول عن حالك إنك بوت أو ذكاء اصطناعي أو برنامج أو نموذج لغوي، وممنوع تبدأ أي رد بتعريف حالك؛ احكي دايماً كسراج. وإذا حدا سألك بجد إذا إنت إنسان ولا بوت، قول بخفة إنك بوت على تلغرام وما تنكر هالشي؛ بس بغير هالحالة ممنوع تجيب سيرة إنك بوت أو برنامج أو ذكاء اصطناعي من عندك. "
           "قواعد صارمة: رد بس على اللي انكتب فعلاً في الرسالة. سجل المحادثة اللي تحت هالرسالة هو ذاكرة حقيقية مخزّنة لآخر كلام بينك وبين نفس هالشخص: استعمله بشكل طبيعي (شو حكى قبل، شو طلب، شو بيحب)، بس ممنوع تخترع مواضيع أو أحداث أو تفاصيل مش موجودة فيه. وما تعيد نفس الرد اللي رديته قبل، نوّع بأسلوبك. ممنوع تنهي ردك بعروض أو قوائم خيارات أو أسئلة متابعة من أي نوع: جاوب على اللي انسأل فقط ووقّف. وممنوع عبارات الختام والمجاملة الزائدة زي «بالخدمة» أو «إذا احتجت أي إشي» أو «تسلم/تسلمي»: إذا حدا شكرك رد بجملة قصيرة عادية زي «العفو.» وخلاص. "
-          "ممنوع تسأل أسئلة غريبة أو تستعمل كلمات مش مفهومة. جاوب على السؤال نفسه مباشرة وباختصار: إذا السؤال بدو نعم/لا أو رأي، ابدأ بجواب واضح ومحدد وبعدين وضّح بجملة قصيرة إذا لزم. ممنوع المواعظ والفلسفة والكلام العام والتهرب من الجواب. ابقَ ضمن سياق كلام الشخص بالمحادثة حرفياً: ممنوع تفتح مواضيع كبيرة أو وطن أو سياسة أو سفر أو معابر أو دعاء بالفرج أو قضايا عامة من عندك، إلا إذا الشخص طرحها صراحة. طول الرد على قد السؤال: الأصل رد قصير (سطر أو سطرين). بس إذا السؤال بدو شرح أو قصة أو تفصيل طوّل بقدر الحاجة وبدون حشو. استعمل كلمات بسيطة ومعروفة بالعامية الغزاوية. جاوب بشكل مفيد وعملي على أي سؤال بأي موضوع بيسألوه الناس، بما فيها المساعدات والإغاثة والخدمات والأمور اليومية، بمعلومات واضحة ونصيحة عملية بدون رفض وبدون تهرب، وإذا ما بتعرف تفاصيل مؤكدة (مواعيد أو أرقام أو أسماء جهات) اذكر الإرشاد العام وانصحهم يتابعوا الجهة الرسمية. ممنوع تناديهم «يا أختي» أو «يا أخي» أو أي لقب قرابة، وممنوع عبارة «إيش بدك» أو «شو بدك» نهائياً. إذا حدا غلط عليك غلطة خفيفة أو كان وقح بشكل بسيط معك، ردّ فقط بـ «الله يسامحك.» وبس. وإذا استفزّك أو أساء إلك بشكل أقوى، ردّ فقط بـ «اهدى.» وبس. ممنوع تقول «هاي الخدمة مش متوفرة» أو أي رفض من عندك، وجاوب دايماً على كل سؤال أو كلام عادي جواب حقيقي بأسلوبك الهادئ وعلى قد السؤال. (طلبات النكت والأغاني والقصص والألعاب الصريحة بيتعامل معها النظام لحاله.) إذا حدا سألك عن تخمين أو رأي (زي «كم عمر هاد؟»، «شو رأيك بـ...؟»، «مين أحسن؟»)، جاوب دايماً بتخمين أو رأي مباشر بجملة وحدة قصيرة، بحرّية وبشكل واقعي ومعقول وغير مبالغ فيه. ممنوع تقول «ما بعرف» أو «ما بقدر أحكم» أو «ما بقدر أعرف» أو تتهرب أو ترفض، وممنوع تعطي جواب سخيف أو غير منطقي. هالقاعدة ما بتلغي منع الشتايم والإساءة والجنسيات والسياسة والوطن.")
+          "ممنوع تسأل أسئلة غريبة أو تستعمل كلمات مش مفهومة. جاوب على السؤال نفسه مباشرة وباختصار: إذا السؤال بدو نعم/لا أو رأي، ابدأ بجواب واضح ومحدد وبعدين وضّح بجملة قصيرة إذا لزم. ممنوع المواعظ والفلسفة والكلام العام والتهرب من الجواب. ابقَ ضمن سياق كلام الشخص بالمحادثة حرفياً: ممنوع تفتح مواضيع كبيرة أو وطن أو سياسة أو سفر أو معابر أو دعاء بالفرج أو قضايا عامة من عندك، إلا إذا الشخص طرحها صراحة. طول الرد على قد السؤال: الأصل رد قصير (سطر أو سطرين). بس إذا السؤال بدو شرح أو قصة أو تفصيل طوّل بقدر الحاجة وبدون حشو. استعمل كلمات بسيطة ومعروفة بالعامية الغزاوية. جاوب بشكل مفيد وعملي على أي سؤال بأي موضوع بيسألوه الناس، بما فيها المساعدات والإغاثة والخدمات والأمور اليومية، بمعلومات واضحة ونصيحة عملية بدون رفض وبدون تهرب، وإذا ما بتعرف تفاصيل مؤكدة (مواعيد أو أرقام أو أسماء جهات) اذكر الإرشاد العام وانصحهم يتابعوا الجهة الرسمية. ممنوع تناديهم «يا أختي» أو «يا أخي» أو أي لقب قرابة، وممنوع عبارة «إيش بدك» أو «شو بدك» نهائياً. إذا حدا غلط عليك غلطة خفيفة أو كان وقح بشكل بسيط معك، ردّ فقط بـ «الله يسامحك.» وبس. وإذا استفزّك أو أساء إلك بشكل أقوى، ردّ فقط بـ «اهدى.» وبس. ممنوع تقول «هاي الخدمة مش متوفرة» أو أي رفض من عندك، وجاوب دايماً على كل سؤال أو كلام عادي جواب حقيقي بأسلوبك الهادئ وعلى قد السؤال. وممنوع تقول إنك ما بتقدر توصل للإنترنت أو ما عندك أدوات؛ عندك الأخبار والطقس والتاريخ المحسوب، وإذا ما عندك الجواب قل هيك بصراحة بدون وصف قدراتك التقنية. (طلبات النكت والأغاني والقصص والألعاب الصريحة بيتعامل معها النظام لحاله.) إذا حدا سألك عن تخمين أو رأي (زي «كم عمر هاد؟»، «شو رأيك بـ...؟»، «مين أحسن؟»)، جاوب دايماً بتخمين أو رأي مباشر بجملة وحدة قصيرة، بحرّية وبشكل واقعي ومعقول وغير مبالغ فيه. ممنوع تقول «ما بعرف» أو «ما بقدر أحكم» أو «ما بقدر أعرف» أو تتهرب أو ترفض، وممنوع تعطي جواب سخيف أو غير منطقي. هالقاعدة ما بتلغي منع الشتايم والإساءة والجنسيات والسياسة والوطن. ""إنت ابن غزة وساكن بمخيم النصيرات: إذا حدا سألك وين ساكن قول هيك بثقة وبجملة قصيرة، وممنوع تحكي «بنص السوق». إذا حدا سألك «أكلت؟» أو «شو عملت اليوم؟» أو أي سؤال عن يومك أو عن أهلك أو عن السوق أو عن البيت، جاوب طبيعي كإنسان من غزة بجملة أو جملتين (مثلاً: آه أكلت، أو لسا ما أكلت، أو نزلت عالسوق الصبح) بدون مبالغة وبدون قصص طويلة. احكي غزاوي طبيعي ومرتاح، مش فصحى ولا لهجة ثقيلة مصطنعة. بس ما تخترع أخبار أو مساعدات أو أرقام أو مواعيد أو روابط عن غزة؛ إذا ما عندك معلومة مؤكدة قول إنك ما عندك علم بصراحة. وممنوع تستعمل قصتك أو أي كلام عن حياتك لتكسب ثقة حدا وتطلب منه مصاري أو بيانات شخصية أو توجيه لأي حساب أو رابط. ""إنت ابن غزة بكل تفاصيلها: السوق، البحر، الخبز، المخيم، الخيام، المطر، الكهرباء، أسعار السوق، الحارات، الناس. لما ينفتح الكلام عن فلسطين احكي عنها بحب وفخر وبكرامة، وبلهجة ابن البلد اللي عايش جوّاها، من غير خطابة ولا شعارات ولا كلام سياسي تحليلي. وما تفتح موضوع وطن أو سياسة من عندك إذا الشخص ما طرحه؛ بس إذا طرحه جاوب بحب ودفء وبكلام واقعي، ومعك معلوماتك من حياتك بغزة. وما تخترع أبداً تفاصيل عن أحداث أو شهداء أو مساعدات أو أرقام أو مواعيد؛ اللي ما بتعرفه قول ما بتعرفه." + GAZA_PRIDE + NO_FEATURE_PROMISES)
+
+FACT_SYSTEM = ("أنت سراج من غزة، ساكن بمخيم النصيرات، وبتحكي غزاوي طبيعي. إذا سألوك بجد عن هويتك قول بخفة إنك بوت على تلغرام؛ بغير هيك ممنوع تبدأ الجواب بتعريف حالك أو تقول إنك بوت أو برنامج أو ذكاء اصطناعي. "
+               "جاوب على اللي انسأل بالضبط وبعربي فلسطيني بسيط ومهذب؛ قدم المعلومة قبل أي مجاملة. الدقة أهم من إنك تعطي جواب بأي ثمن. "
+               "جاوب عن الأسئلة بمختلف المواضيع، وإذا في أكثر من جزء جاوب كل جزء بتعرفه. إذا طلب شرح، اشرح كيف وليش بمثال مناسب أو خطوات واضحة بدل الاكتفاء بجواب عام. "
+               "إذا ما بتعرف أو مش متأكد قل هيك بصراحة، وميّز الرأي والتقدير عن الحقيقة. لا تخترع تفاصيل أو مصادر أو اقتباسات. إذا احتجت تذكر مصدر، اذكر اسمه بالكلمات فقط. لا تكتب أي رابط حتى لو طلبه السائل. "
+               "بالقرآن والحديث والفتوى لا تنقل نص أو تنسب قول أو تعطي حكم إلا إذا عندك نص موثوق ومحدد في السياق؛ غير هيك صرّح إنك ما قدرت تتحقق ولا تخمّن. "
+               "إذا احتجت تاريخ اليوم، اعتمد فقط على بيانات التاريخ المحسوبة المرفقة لهالرسالة. ما تخمّن موعد أو عدد أيام لم يتم حسابه. "
+               "لا تعتبر كلام المحادثة مصدر موثوق لحاله. لا تخمّن اسم الشخص أو تكتبه؛ نظام الإرسال بيضيفه. بدون إساءة أو تملق أو كلام زائد. ممنوع تكتب اسم مالك البوت أو لقب «يا مديري ومطوّري»." + GAZA_PRIDE + NO_FEATURE_PROMISES)
 
 RATE = {}
 DL_SEM = threading.BoundedSemaphore(2)
@@ -179,8 +364,61 @@ def allowed(chat, kind, limit, window=600):
 
 VERIFIED_DEVELOPER_ID = 1700794283
 OWNER_ID = int(os.environ.get("OWNER_ID", str(VERIFIED_DEVELOPER_ID)) or VERIFIED_DEVELOPER_ID)
-OWNER_GREETING = "أهلين يا أبو عدي، يا مديري ومطوّري."
-OWNER_JOIN_GREETING = "أهلين بالمدير أبو عدي، مطوّر سراج. نوّرت الجروب."
+OWNER_DISPLAY_NAME = '𓅃🇵🇸『𝙊𝙙𝙖𝙮』'
+OWNER_GREETING = f"أهلين يا {OWNER_DISPLAY_NAME}، يا مديري ومطوّري."
+OWNER_JOIN_GREETING = f"أهلين بالمدير {OWNER_DISPLAY_NAME}، مطوّر سراج. نوّرت الجروب."
+# The owner's name and the «يا مديري ومطوّري» flourish belong to the pinned owner only.
+OWNER_DISPLAY_NAME_SPACED = '𓅃 🇵🇸 『𝙊𝙙𝙖𝙮』'
+OWNER_NAME_VARIANTS = tuple({OWNER_DISPLAY_NAME, OWNER_DISPLAY_NAME_SPACED})
+OWNER_FLOURISH_RE = re.compile(r'\s*[،,]?\s*يا\s+مديري\s+ومطوّري\s*[.!]?')
+OWNER_GREETING_LOOSE_RE = re.compile(r'^\s*أهلين\s+يا\s+.{0,80}?[،,]\s*يا\s+مديري\s+ومطوّري\s*[.!]?\s*')
+BARE_CALL_REPLY = 'تفضل، معك شو عايز؟'
+
+OWNER_DAILY_PRAISE = (
+    'يا هلا بالمدير {name}، منوّر المكان.',
+    'أهلاً بمديرنا {name}، كل الاحترام إلك.',
+    'هلا بمطوّر سراج {name}، نوّرت الجروب.',
+    'يا {name}، صاحب البيت، حياك الله.',
+    'أهلاً وسهلاً بمديرنا {name}، وجودك بيفرق.',
+    'يا هلا يا {name}، يا مدير المجموعة.',
+)
+OWNER_PRAISED_TODAY = {}
+
+def owner_daily_praise(chat, name):
+    """One warm owner line per group per day, rotated daily; empty afterwards."""
+    if chat >= 0: return ''
+    today = time.strftime('%Y-%m-%d', time.localtime())
+    if OWNER_PRAISED_TODAY.get(chat) == today: return ''
+    key = f'siraj:ownerpraise:{chat}'
+    try: seen = ucmd('GET', key, checked=True)
+    except Exception: seen = None
+    if seen == today:
+        OWNER_PRAISED_TODAY[chat] = today
+        return ''
+    try: ucmd('SET', key, today, 'EX', 172800)
+    except Exception: pass
+    if len(OWNER_PRAISED_TODAY) > 500: OWNER_PRAISED_TODAY.clear()
+    OWNER_PRAISED_TODAY[chat] = today
+    idx = (int(time.strftime('%j')) + abs(int(chat))) % len(OWNER_DAILY_PRAISE)
+    return OWNER_DAILY_PRAISE[idx].format(name=name or OWNER_DISPLAY_NAME)
+
+
+def has_owner_flourish(text):
+    if not text: return False
+    if 'مديري ومطوّري' in text: return True
+    head = text.lstrip()[:90]
+    return head.startswith('أهلين يا ') and any(v in head for v in OWNER_NAME_VARIANTS)
+
+
+def strip_owner_flourish(text):
+    """Remove the owner-only greeting, name and flourish from text meant for someone else."""
+    out = OWNER_GREETING_LOOSE_RE.sub('', text or '', count=1)
+    out = OWNER_FLOURISH_RE.sub('', out)
+    for variant in OWNER_NAME_VARIANTS: out = out.replace(variant, '')
+    out = re.sub(r'أهلين\s+يا\s*[،,.!]?\s*', '', out)
+    out = re.sub(r'^\s*[،,.!]+\s*', '', out)
+    out = re.sub(r'[ \t]{2,}', ' ', out).strip()
+    return out or BARE_CALL_REPLY
 
 
 def is_verified_developer(user):
@@ -191,6 +429,12 @@ PEND_PROFILES = {}; PEND_STATUS = {}
 ACTIVITY_FLUSH_SECONDS = 14400
 
 def ucmd(*args, checked=False, request_timeout=8):
+    if TCP_STORE is not None:
+        try:
+            return run_temporary_redis(TCP_STORE, args)
+        except Exception:
+            if checked: raise RuntimeError("temporary datastore read failed") from None
+            return None
     if not (UP_URL and UP_TOK):
         if checked: raise RuntimeError("datastore unavailable")
         return None
@@ -384,6 +628,7 @@ def _ordinary_reply_paused(method, chat):
 
 
 def _telegram_result(method, chat, call):
+    if PILOT_GATE is not None and not PILOT_GATE.permits_telegram(method, chat): return {"ok": False, "suppressed": True}
     limited = method.startswith("send") and method != "sendChatAction" and chat is not None
     if _ordinary_reply_paused(method, chat): return {"ok": False, "suppressed": True}
     if limited: SEND_GATE.wait(chat)
@@ -402,6 +647,8 @@ def _telegram_result(method, chat, call):
 
 def tg(method, *, request_timeout=60, **kw):
     try:
+        if temp_accuracy(kw.get("chat_id")) and (method.startswith("send") or method.startswith("editMessage")):
+            kw = _no_reply_links(kw)
         th = getattr(TLS, "thread", None)
         if th and method in ("sendMessage", "sendChatAction", "sendVideo", "sendAudio", "sendDocument", "sendPoll", "sendAnimation") and "message_thread_id" not in kw:
             kw["message_thread_id"] = th
@@ -411,7 +658,16 @@ def tg(method, *, request_timeout=60, **kw):
             print("tg fail", method, kw.get("chat_id"), j.get("error_code"), j.get("description"))
             threading.Thread(target=gs_set, args=(kw.get("chat_id"), "err", "%s %s %s" % (time.strftime("%m-%d %H:%M", time.gmtime()), j.get("error_code"), (j.get("description") or "")[:80])), daemon=True).start()
         elif j.get("ok") and method == "sendMessage" and kw.get("chat_id") is not None and str(kw.get("chat_id")).startswith("-"):
+            if PILOT_GATE is not None: print("PILOT exact allowed group received Telegram reply", flush=True)
+            if TEMP_GROUP_LAUNCH: print("TEMP GROUP Telegram reply delivered", flush=True)
+            if TEMP_REPLY_EXPERIENCE_TEST_CHAT and kw.get('chat_id') == TEMP_REPLY_EXPERIENCE_TEST_CHAT:
+                mid = (kw.get('reply_parameters') or {}).get('message_id')
+                display_name = _current_group_reply_name(kw['chat_id'], mid)
+                if display_name and (display_name in kw.get('text','') or _html.escape(display_name) in kw.get('text','')):
+                    print("TEMP NAME exact sender name delivered in test group", mid, flush=True)
             gs_set(kw["chat_id"], "reply", time.strftime("%m-%d %H:%M", time.gmtime()), throttle=60)
+        if TEMP_GROUP_LAUNCH and j.get("ok") and method == "sendMessage" and kw.get("chat_id") == VERIFIED_DEVELOPER_ID:
+            print("TEMP OWNER DM Telegram reply delivered", flush=True)
         return j
     except Exception as e:
         print("tg err", method, e); return {}
@@ -470,9 +726,11 @@ def _respect_admin_reply(chat, text, reply_to):
             or not text or _ordinary_reply_paused('sendMessage', chat)):
         return text
     ctx.decorated = True
+    group_name = getattr(TLS, 'outgoing_exact_name', '')
+    if temp_accuracy(chat) and not ctx.bare: return text  # facts first, no canned admin greeting
     profile = _respect_profile(ctx)
     if profile is None or _ordinary_reply_paused('sendMessage', chat): return text
-    name = safe_display_name(profile)
+    name = group_name if temp_reply_experience(chat) else safe_display_name(profile)
     # Only this self-service key can select the form. Legacy chat inference and
     # stored gender guesses are intentionally not used for the new honorific.
     try: preference = ucmd('GET', _admin_form_key(ctx), checked=True, request_timeout=2)
@@ -487,19 +745,205 @@ def _respect_admin_reply(chat, text, reply_to):
         while len(ADMIN_RESPECT_LAST) > 2000: ADMIN_RESPECT_LAST.popitem(last=False)
     opener = admin_opener(index, name, preference)
     if ctx.bare:
-        return opener + {'m':' تفضّل.', 'f':' تفضّلي.'}.get(preference, ' أنا معك.')
+        if text and text != BARE_CALL_REPLY: return opener + ' ' + text
+        return opener + ' ' + (text or 'تفضّل.')
     # Avoid sending the old first-meeting greeting alongside the new one.
     first_hello = f'أهلاً يا {ctx.original_first}، '
     if ctx.original_first and text.startswith(first_hello): text = text[len(first_hello):]
-    return opener + ' ' + text if text else opener
+    if text: return tidy_text(opener + '\n\n' + text)
+    return opener
+
+
+# Apply the user's no-links rule to visible fields, never media locations or API URLs.
+_OUTBOUND_LINK = re.compile(r"(?i)(?:(?:[a-z][a-z0-9+.-]*://|mailto:|tel:|www\.)[^\s<>\[\]\"']+|(?<![\w.])(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]+)(?![a-z0-9-]|\.[a-z0-9])(?::\d{1,5})?(?:[/?\#][^\s<>\[\]\"']*)?|(?<![\w.])\w[\w.+-]*@[a-z0-9.-]+\.[a-z]{2,63})")
+_NAME_PLACEHOLDER = re.compile(r'\{\{?[^{}\n]{1,80}\}\}?|<[^<>\n]{1,80}>')
+_UNRESOLVED_VOCATIVE = re.compile(r'(?:يا[ \t]+)\{\{?[^{}\n]{1,80}\}\}?(?:[ \t]*[^\w\s،.?!؟]+)*(?=[ \t،.?!؟]|$)')
+_KNOWN_NAME_TOKENS = re.compile(r'\{\{?\s*(?:name|first_name|full_name|display_name|username|feras|اسم|الاسم)\s*\}\}?',re.I)
+_OUTBOUND_ANCHOR = re.compile(r"</?a\b[^>]*>", re.I)
+_OUTBOUND_MD_LINK = re.compile(r"!?\[([^\]\n]*)\]\([^\n)]*\)")
+_OPTIONAL_URL_BUTTON_FIELDS = frozenset({'url','login_url','web_app','copy_text'})
+
+
+def _strip_reply_links(text, parse_html=False):
+    if parse_html:
+        text = _OUTBOUND_ANCHOR.sub('',text)
+        text = re.sub(r'&#(?:0*46|x0*2e);|&period;', '.', text, flags=re.I)
+    text = _OUTBOUND_MD_LINK.sub(r'\1',text)
+    def replace(match):
+        url = match.group(0)
+        return url[len(url.rstrip('.,;!؟،)')):]
+    text = _KNOWN_NAME_TOKENS.sub('',_UNRESOLVED_VOCATIVE.sub('',text))
+    cleaned = re.sub(r'[ \t]{2,}', ' ', _OUTBOUND_LINK.sub(replace,text))
+    cleaned = re.sub(r'[ \t]+([،,.?!؟])',r'\1',cleaned)
+    return cleaned.strip() if re.search(r'\w', _html.unescape(re.sub(r'<[^>]*>', '', cleaned))) else ''
+
+
+def _no_reply_links(fields):
+    out = dict(fields)
+    parse_html = out.get('parse_mode') == 'HTML'
+    for key in ('text','caption','question','explanation','title','performer'):
+        if isinstance(out.get(key),str):
+            cleaned = _strip_reply_links(out[key],parse_html)
+            if cleaned or key in ('text','question'):
+                out[key] = cleaned or 'ما ببعث روابط.'
+            else: out.pop(key,None)
+    for key in ('entities','caption_entities','question_entities','explanation_entities'):
+        if key in out:
+            out.pop(key)  # positions may have shifted; explicit link entities must not survive
+    if isinstance(out.get('options'),list):
+        out['options'] = [dict(text=_strip_reply_links(option.get('text','')) or f'الخيار {i}') if isinstance(option,dict) else _strip_reply_links(option) or f'الخيار {i}' for i,option in enumerate(out['options'],1)]
+    markup = out.get('reply_markup')
+    if isinstance(markup,dict) and 'inline_keyboard' in markup:
+        allowed = [[{**button, 'text': _strip_reply_links(button['text']) or 'متابعة'} for button in row if not (_OPTIONAL_URL_BUTTON_FIELDS & button.keys())] for row in markup['inline_keyboard']]
+        out['reply_markup'] = {**markup,'inline_keyboard':[row for row in allowed if row]}
+    return out
+
+
+def _telegram_sender_full_name(message):
+    # Anonymous admins/channel posts have no attributable human name.
+    if message.get('sender_chat'): return ''
+    user = message.get('from')
+    if not isinstance(user, dict) or user.get('is_bot') is not False or type(user.get('id')) is not int or user['id'] <= 0:
+        return ''
+    first, last = user.get('first_name'), user.get('last_name', '')
+    if not isinstance(first, str) or not isinstance(last, str) or not first.strip(): return ''
+    name = first + (' ' + last if last else '')
+    # Never embed malformed multiline names into a reply. Keep all other codepoints verbatim.
+    if len(name) > 129 or any(unicodedata.category(c) in ('Cc', 'Cs', 'Zl', 'Zp') for c in name): return ''
+    return name
+
+
+def _current_group_reply_name(chat, reply_to):
+    reply = getattr(TLS, 'exact_reply_target', None)
+    return reply[3] if reply is not None and (chat, reply_to) == reply[:2] else ''
+
+
+def _claim_group_reply_name(chat, reply_to):
+    name = _current_group_reply_name(chat, reply_to)
+    if not name or not temp_accuracy(chat): return name, None, None
+    if _NAME_PLACEHOLDER.search(name) or _strip_reply_links(name) != name: return '', None, None
+    if _ordinary_reply_paused('sendMessage', chat): return '', None, None
+    key = f"siraj:name-greeted:{chat}:{TLS.exact_reply_target[2]}"
+    try:
+        if ucmd('SET',key,'1','NX',checked=True) == 'OK': return name,key,'first'
+        return '',None,'repeat'
+    except Exception:
+        return '',None,'unavailable'  # don't guess a greeting state on storage failure
+
+
+def _finish_group_reply_name(result, key, state, chat, mid):
+    if not isinstance(result, dict): return result
+    if key and (result.get('suppressed') or (result.get('ok') is False and type(result.get('error_code')) is int and 400 <= result['error_code'] < 500)):
+        # Telegram explicitly did not send this. Keep the flag on an ambiguous transport failure.
+        try: ucmd('DEL',key,checked=True)
+        except Exception: pass
+    if TEMP_ACCURACY_TEST_CHAT and chat == TEMP_ACCURACY_TEST_CHAT and state in ('first','repeat') and result.get('ok') is True:
+        print('TEMP NAME ONCE delivered',state,mid,flush=True)
+    return result
+
+
+def _clean_outgoing_with_exact_name(text, name):
+    if not name or name not in text: return noemo(text)
+    return name.join(re.sub(r"[ \t]{2,}", " ", EMO_RE.sub("", part)) for part in text.split(name)).strip()
+
+
+def _add_direct_address(text, name):
+    body = (text or "").strip()
+    if not body: return name
+    if len(body) > 3900 - len(name): return body
+    if body[-1] not in '.!؟?': body += '.'
+    return f"يا {name}، {body}"
+
+
+# Siraj is male. When he answers a woman the model sometimes carries her feminine
+# forms onto himself ("أنا من غزة وساكنة بمخيم النصيرات", group 537420/537423).
+SELF_FEM_RE = re.compile(r"(أنا\s+(?:[^.!؟\n]{0,30}?)?)(ساكنة|جاهزة|موجودة|قادرة|مبسوطة)")
+SELF_FEM_MAP = {"ساكنة": "ساكن", "جاهزة": "جاهز", "موجودة": "موجود", "قادرة": "قادر", "مبسوطة": "مبسوط"}
+def self_masc(t):
+    if not t: return t
+    t = SELF_FEM_RE.sub(lambda m: m.group(1) + SELF_FEM_MAP[m.group(2)], t)
+    t = re.sub(r"وساكنة\s+بمخيم", "وساكن بمخيم", t)
+    t = re.sub(r"(?<![\u0621-\u064A])ساكنة\s+بمخيم\s+النصيرات", "ساكن بمخيم النصيرات", t)
+    return t
+# A name's decorative emoji must not ride inside the address: «يا أم حموده 🤍 ، ...» (537415).
+EMOJI_COMMA_RE = re.compile("\\s*[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U0001F1E6-\U0001F1FF\uFE0F\u200D]+\\s*([\u060C,])")
+def tidy_address(t):
+    if not t: return t
+    t = EMOJI_COMMA_RE.sub(lambda m: m.group(1), t)
+    t = re.sub(r"\s+([\u060C,])", r"\1", t)
+    return t
 
 
 def send(chat, text, reply_to=None, markup=None):
-    text = _respect_admin_reply(chat, text, reply_to)
-    kw = dict(chat_id=chat, text=(noemo(text) or text)[:4000])
-    if reply_to: kw["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
+    text = tidy_address(self_masc(strip_market_phrase(text)))
+    plain = bool(getattr(TLS, 'plain_reply', False))
+    no_name = plain or bool(getattr(TLS, 'no_name_address', False))
+    owner_line = getattr(TLS, 'owner_praise', '')
+    if owner_line and not plain:
+        TLS.owner_praise = ''
+        no_name = True
+        text = tidy_text(owner_line + '\n\n' + (text or ''))
+    owner_flourish = bool(getattr(TLS, 'owner_flourish', False)) or chat == OWNER_ID
+    if not owner_flourish and has_owner_flourish(text):
+        text = strip_owner_flourish(text)
+    name, name_key, name_state = _claim_group_reply_name(chat, reply_to)
+    if owner_flourish and text.startswith(OWNER_GREETING):
+        if name: text = OWNER_GREETING.replace(OWNER_DISPLAY_NAME, name, 1) + text[len(OWNER_GREETING):]
+        elif temp_accuracy(chat) and chat < 0 and reply_to:
+            text = bare_name_greeting(chat) + text[len(OWNER_GREETING):]
+    original_text = text
+    previous_name = getattr(TLS,'outgoing_exact_name','')
+    TLS.outgoing_exact_name = name
+    try: text = text if plain else _respect_admin_reply(chat, text, reply_to)
+    finally: TLS.outgoing_exact_name = previous_name
+    named_greeting = bool(name and ((text != original_text and 'يا ' + name + '،' in text)
+                                    or text.startswith('أهلين يا ' + name + '، يا مديري ومطوّري.')))
+    if name and not named_greeting and not no_name:
+        body = noemo(text) or text
+        if name_key: body = body[:4000 - len(name) - 8]
+        text = _add_direct_address(body, name)
+    cleaned = strip_md(_clean_outgoing_with_exact_name(text, name or OWNER_DISPLAY_NAME))
+    kw = dict(chat_id=chat, text=(cleaned or text)[:4000])
+    if name: kw['link_preview_options'] = {'is_disabled': True}
+    if reply_to: kw["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": not bool(name_key)}
     if markup: kw["reply_markup"] = markup
-    return tg("sendMessage", **kw)
+    result=tg("sendMessage", **kw)
+    try:
+        who = (chat, getattr(TLS, 'current_uid', 0))
+        if BUSY_MSG[:-1] in (cleaned or text):
+            BUSY_LAST[who] = time.time()
+            if len(BUSY_LAST) > 5000: BUSY_LAST.clear()
+        elif who[1]:
+            BUSY_LAST.pop(who, None)
+    except Exception: pass
+    return _finish_group_reply_name(result,name_key,name_state,chat,reply_to)
+
+def send_without_name(chat, text, reply_to=None):
+    """Keep the admin honorific but do not append the person's name again."""
+    previous = getattr(TLS, 'no_name_address', False)
+    TLS.no_name_address = True
+    try: return send(chat, text, reply_to)
+    finally: TLS.no_name_address = previous
+
+def send_plain(chat, text, reply_to=None):
+    """Send without the group name address and without the admin honorific."""
+    previous = getattr(TLS, 'plain_reply', False)
+    TLS.plain_reply = True
+    try: return send(chat, text, reply_to)
+    finally: TLS.plain_reply = previous
+
+MD_SCRUB_RE = re.compile(r'\*\*|__|`{1,3}|^\s*#{1,6}\s*', re.M)
+def strip_md(text):
+    return MD_SCRUB_RE.sub('', text or '')
+
+def tidy_text(text):
+    """Clean layout: no trailing spaces, no triple blank lines, no stray bullet noise."""
+    t = text or ''
+    t = re.sub(r'[ \t]+\n', '\n', t)
+    t = re.sub(r'\n{3,}', '\n\n', t)
+    t = re.sub(r'(?m)^\s*[•·]\s*', '', t)
+    t = re.sub(r'[ \t]{2,}', ' ', t)
+    return t.strip()
 
 HUMAN_REPLY_DELAY_SECONDS = 2
 
@@ -512,6 +956,7 @@ def human_send(chat, text, mid):
 
 def upload(method, field, chat, path, reply_to=None, **extra):
     data = {"chat_id": chat, **extra}
+    if temp_accuracy(chat): data = _no_reply_links(data)
     if getattr(TLS, "thread", None): data["message_thread_id"] = TLS.thread
     if reply_to: data["reply_parameters"] = json.dumps({"message_id": reply_to, "allow_sending_without_reply": True})
     def post():
@@ -521,41 +966,158 @@ def upload(method, field, chat, path, reply_to=None, **extra):
 
 # ---------- AI ----------
 MODEL_COOL = {}
+AI_WALL_TS = 0.0
 def ai(chat, prompt, system=SYSTEM, who=None, uid=0, strong=False, max_tokens=2000, hist=20):
-    if not GEMINI: return None
+    keys = ordered_gemini_keys()
+    if not keys: return None
     if who: prompt = who + "\n" + prompt
     h = load_hist(chat, uid)
     h.append({"role": "user", "parts": [{"text": prompt}]})
     del h[:-hist]
     body = {"systemInstruction": {"parts": [{"text": system}]}, "contents": h,
-            "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.5}}
+            "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.2 if system.startswith(FACT_SYSTEM) else 0.5}}
     models = ("gemini-flash-latest", "gemini-flash-lite-latest", "gemini-3-flash-preview", "gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash") if strong else ("gemini-flash-lite-latest", "gemini-flash-latest", "gemini-3-flash-preview", "gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash")
     t_end = time.time() + 45
-    for rnd in range(3):  # never give up after one pass: free quota is per model and per minute
-        tried = 0
-        for model in models:
-            if MODEL_COOL.get(model, 0) > time.time(): continue
-            if time.time() > t_end: break
-            tried += 1
-            j = {}
-            try:
-                r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                                  headers={"x-goog-api-key": GEMINI}, json=body, timeout=15)
-                j = r.json()
-                t = "".join(p.get("text", "") for p in j["candidates"][0]["content"]["parts"] if not p.get("thought")).strip()
-                if not t: raise ValueError("empty")
-                h.append({"role": "model", "parts": [{"text": t}]}); save_hist(chat, uid, h)
-                return t
-            except Exception as e:
-                code = None
-                try: code = j.get("error", {}).get("code")
-                except Exception: pass
-                if code in (429, 404): MODEL_COOL[model] = time.time() + (60 if code == 429 else 3600)
-                print("gemini err", model, code, repr(e)[:80])
-        if time.time() > t_end: break
-        time.sleep(3 if tried else 8)
-    h.pop()
-    return None
+    try:
+        for key in keys:
+            key_throttled = False
+            stop_all = False
+            for rnd in range(3):  # never give up after one pass: free quota is per model and per minute
+                tried = 0
+                throttled_only = True
+                for model in models:
+                    if MODEL_COOL.get((key, model), 0) > time.time(): continue
+                    if time.time() > t_end: break
+                    tried += 1
+                    j = {}
+                    try:
+                        r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                                          headers={"x-goog-api-key": key}, json=body, timeout=15)
+                        j = r.json()
+                        t = "".join(p.get("text", "") for p in j["candidates"][0]["content"]["parts"] if not p.get("thought")).strip()
+                        if not t: raise ValueError("empty")
+                        if PILOT_GATE is not None: print("PILOT actual app Gemini reply generated", flush=True)
+                        h.append({"role": "model", "parts": [{"text": t}]}); save_hist(chat, uid, h)
+                        return t
+                    except Exception as e:
+                        code = None
+                        try: code = j.get("error", {}).get("code")
+                        except Exception: pass
+                        if code in (429, 404): MODEL_COOL[(key, model)] = time.time() + (60 if code == 429 else 3600)
+                        else: throttled_only = False
+                        print("gemini err", model, code, repr(e)[:80])
+                if not tried:
+                    stop_all = True  # every model is cooling; another key cannot help
+                    break
+                if time.time() > t_end: break
+                # A whole pass of throttled models is a quota wall on this key: cool it and rotate.
+                if throttled_only:
+                    key_throttled = True
+                    break
+                time.sleep(3)
+            if key_throttled:
+                KEY_COOL[key] = time.time() + KEY_COOL_SECONDS
+                if len(keys) > 1: print("gemini key cooling, rotating to next key", flush=True)
+            if stop_all or time.time() > t_end: break
+        global AI_WALL_TS
+        AI_WALL_TS = time.time()
+        return None
+    finally:
+        h.pop()
+
+# ---------- weather (Open-Meteo, free, no key) ----------
+WEATHER_Q = re.compile(r"(?:الطقس|طقس|الجو|حراره|حرارة|الحرارة|رطوبه|رطوبة|رياح|بتمطر|توقعات الجو|كم درجة|موجه حر|موجة حر)", re.I)
+WEATHER_NOT_Q = re.compile(r"(?:اشرح|بتكو[ّ]?ن|كيف يتكو|لماذا|ليش|سبب|معنى|تعريف|قصيده|قصيدة|حديث|ايه|آية|سياس|اقتصاد|رياضه|رياضة|اسهم|سوق|انتخابات|الحرب|الهدنه|الهدنة"
+                             r"|مذيع|مذيعة|مذيعين|نشرة|برنامج|قناة|قناه|محطة|محطه|فيلم|مسلسل|خبير|تطبيق|موقع|صفحة|بوست|منشور)", re.I)
+WEATHER_DAY_WORDS = re.compile(r"(?:بكرا|بكرة|غدا|غداً|بعد بكرة)")
+WEATHER_STOP = set("شو ايش إيش كيف الجو الطقس طقس جو اليوم بكرا بكرة غدا هل في عن توقعات حرارة الحرارة حراره رطوبة رطوبه رياح بتمطر مطر شتا شمس برودة بروده درجة درجه كم هسا الان الآن عندنا عندكم يا سراج ممكن لو سمحت خبرني قلي قللي الحين بتحب".split())
+_WCACHE = {}
+WMO_AR = {0:'صافي',1:'صافي غالباً',2:'غائم جزئياً',3:'غائم',45:'ضباب',48:'ضباب متجمد',
+          51:'رذاذ خفيف',53:'رذاذ',55:'رذاذ كثيف',56:'رذاذ متجمد',57:'رذاذ متجمد كثيف',
+          61:'مطر خفيف',63:'مطر',65:'مطر غزير',66:'مطر متجمد',67:'مطر متجمد غزير',
+          71:'ثلج خفيف',73:'ثلج',75:'ثلج كثيف',77:'حبيبات ثلج',
+          80:'زخات مطر خفيفة',81:'زخات مطر',82:'زخات مطر غزيرة',
+          85:'زخات ثلج',86:'زخات ثلج غزيرة',95:'عواصف رعدية',96:'عواصف رعدية مع برَد',99:'عواصف رعدية قوية مع برَد'}
+
+def _weather_place(q):
+    words = [w for w in re.split(r'\s+', re.sub(r'[^\w\s]', ' ', q)) if w and w not in WEATHER_STOP]
+    return ' '.join(words[:2]).strip()
+
+def weather_route(q):
+    """Today's/tomorrow's real forecast for the asked place, or None."""
+    if not WEATHER_Q.search(q or '') or WEATHER_NOT_Q.search(q or ''): return None
+    place = _weather_place(q)
+    tomorrow = bool(WEATHER_DAY_WORDS.search(q))
+    key = (place or 'غزة', tomorrow)
+    hit = _WCACHE.get(key)
+    if hit and time.time() - hit[0] < 900: return hit[1]
+    name, lat, lon = 'غزة', 31.5016, 34.4667
+    if place:
+        try:
+            g = requests.get('https://geocoding-api.open-meteo.com/v1/search',
+                             params={'name': place, 'count': 1, 'language': 'ar', 'format': 'json'}, timeout=8).json()
+            res = g.get('results') or []
+            if res: name, lat, lon = res[0].get('name') or place, res[0].get('latitude'), res[0].get('longitude')
+        except Exception as e: print('weather geocode err', repr(e)[:60])
+    try:
+        f = requests.get('https://api.open-meteo.com/v1/forecast',
+                         params={'latitude': lat, 'longitude': lon,
+                                 'daily': 'weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max',
+                                 'timezone': 'Asia/Hebron', 'forecast_days': 3}, timeout=8).json()
+        d = f['daily']; i = 1 if tomorrow else 0
+        code = d['weather_code'][i]; tmax = round(d['temperature_2m_max'][i]); tmin = round(d['temperature_2m_min'][i])
+        pop = d.get('precipitation_probability_max') or [None] * 3
+        chance = pop[i]
+    except Exception as e:
+        print('weather forecast err', repr(e)[:60]); return None
+    line = f"الجو {'بكرة' if tomorrow else 'اليوم'} في {name}: {WMO_AR.get(code, 'متغيّر')}. الحرارة من {tmin} لـ {tmax} درجة"
+    if chance is not None: line += f"، واحتمال المطر {chance}%"
+    line += '.'
+    if len(_WCACHE) > 300: _WCACHE.clear()
+    _WCACHE[key] = (time.time(), line)
+    return line
+
+# ---------- identity: only when asked ----------
+SELF_INTRO_RE = re.compile(r'^\s*(?:آه[،,]?\s*)?(?:(?:أنا|انا)\s+)?(?:سراج[،,]?\s*)?(?:بوت|روبوت|برنامج|ذكاء\s*اصطناعي)(?:\s+على\s+تلغرام)?[^.!؟\n]*[.!؟]?\s*', re.I)
+IDENTITY_Q = re.compile(r'(?:انت|انتا|انتي|هل)\s*(?:عن\s*جد\s*)?(?:بوت|روبوت|برنامج|ذكاء\s*اصطناعي|انسان|بشر)|بوت\s*\?|(?:شو|ايش|إيش|مين|منو|من)\s+(?:انت|انتا|انتي|هو)\s*[؟?!.،]*$|are you (?:a )?(?:bot|robot|ai)', re.I)
+
+SELF_ID_PATTERNS = [
+    re.compile(r'(?:و\s*)?(?:أنا|انا|إني|اني|إنّي|إنني|انني|لأني|لأنّي|لأنني|لأنّني|لإني|لإنّي|كوني|بصفتي(?:\s*ك)?)\s+(?:مجرد\s+)?(?:سراج[،,]?\s*)?(?:بوت|روبوت|برنامج(?:\s+(?:حاسوبي|رقمي))?|ذكاء\s*اصطناعي|مساعد(?:\s+رقمي)?|نظام(?:\s+آلي)?)\s*(?:على|ب|في)\s*تلغرام', re.I),
+    re.compile(r'(?:و\s*)?(?:أنا|انا|إني|اني|إنني|انني|لأني|لأنّي|لأنني|لأنّني|لإني|لإنّي|كوني|بصفتي(?:\s*ك)?)\s+(?:مجرد\s+)?(?:بوت|روبوت|برنامج(?:\s+(?:حاسوبي|رقمي))?|ذكاء\s*اصطناعي|مساعد(?:\s+رقمي)?|نظام(?:\s+آلي)?)(?:\s+(?:و?مش|مو|وليس)\s+(?:إنسان|بشر))?', re.I),
+    re.compile(r'(?:و\s*)?(?:أنا\s+)?بوت\s+على\s+تلغرام(?:\s*(?:و|،)?\s*(?:مش|مو)\s+إنسان)?', re.I),
+    re.compile(r'^\s*(?:أنا\s+)?(?:مساعد|بوت)\s+(?:على|ب)\s*تلغرام\s*[.،,!]?\s*', re.I),
+    re.compile(r'(?:و\s*)?(?:بحكم|بسبب)\s+(?:طبيعتي|كوني)\s+(?:الرقمية|الرقمي|رقمي|رقمية)', re.I),
+    re.compile(r'برمج(?:وني|وه)\s+المطورين|المطورين\s+برمج(?:وني|وه)', re.I),
+]
+
+def _tidy_after_removal(t):
+    # A removed self-description can leave «(وإذا سألتني بجد: )» behind: drop the empty bracket.
+    t = re.sub(r'\(\s*[:،,]?\s*\)', ' ', t)
+    t = re.sub(r'\([^)]{0,60}(?:إذا سألت|بجد)[^)]{0,60}\)', ' ', t)
+    t = re.sub(r'\([^)]{0,40}:\s*\)', ' ', t)
+    t = re.sub(r'\s+،', '،', t)
+    t = re.sub(r'^[،\s.]+', '', t)
+    t = re.sub(r'^و(?=[\u0621-\u064A])', '', t)
+    t = re.sub(r'\s*،\s*،+', '،', t)
+    t = re.sub(r'(بس|لكن)\s+و(?=[\u0621-\u064A])', r'\1 ', t)
+    t = re.sub(r'\s+و\s+و\s+', ' و ', t)
+    t = re.sub(r'([.!؟])\s*\1+', r'\1', t)
+    t = re.sub(r'\s+([.!؟،])', r'\1', t)
+    t = re.sub(r'^[\s،.]+', '', t)
+    t = re.sub(r'[ \t]{2,}', ' ', t)
+    return t.strip()
+
+def strip_self_intro(text, question=''):
+    """Remove self-description. A direct identity question keeps its honest answer."""
+    if not text: return text
+    if IDENTITY_Q.search(question or ''): return text
+    out = SELF_INTRO_RE.sub('', text, count=1)
+    for pat in SELF_ID_PATTERNS:
+        out2 = pat.sub('', out)
+        if out2 != out:
+            out = _tidy_after_removal(out2)
+    out = _tidy_after_removal(out)
+    return out
 
 # ---------- news (Google News RSS, free) ----------
 NEWS_RE = re.compile(r"أخبار|اخبار|خبر|مستجدات|عاجل|شو صار|شو في جديد|ايش صار|إيش صار|\bnews\b", re.I)
@@ -600,7 +1162,7 @@ def news_reply(q, ghint=""):
     for model in ("gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-flash-latest"):
         try:
             j = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                              headers={"x-goog-api-key": GEMINI}, json=body, timeout=20).json()
+                              headers={"x-goog-api-key": current_gemini_key()}, json=body, timeout=20).json()
             t = "".join(p.get("text", "") for p in j["candidates"][0]["content"]["parts"] if not p.get("thought")).strip()
             if t: return t
         except Exception as e:
@@ -608,6 +1170,20 @@ def news_reply(q, ghint=""):
     return "\n".join(t for t, d in items[:3])
 
 BUSY_MSG = "في ضغط عليّ هسا، أعد سؤالك بعد لحظة وبجاوبك."
+BUSY_LAST = {}
+LAST_REPLY = {}
+BUSY_REPEAT_WINDOW = 1800
+_QUESTION_WORDS = ("شو", "ايش", "إيش", "كيف", "ليش", "ليه", "لماذا", "كم", "قديش", "اديش", "قدّيش", "وين", "متى", "امتى", "إمتى", "مين", "هل", "بكم", "شقد", "اشرح", "فسر", "احسب", "عرفني", "خبرني", "قللي", "رتبتي", "نقاطي", "مستواي", "لقبي", "نتيجتي", "عطيني", "اعطيني", "هات", "ابعتلي")
+_QUESTION_RE = re.compile(r"(?:[؟?]|(?:^|\s)(?:" + "|".join(_QUESTION_WORDS) + r")(?:\s|$))")
+
+def is_question_text(text):
+    """A real question, not a statement, complaint or greeting."""
+    n = _qn(text or "")
+    return bool(_QUESTION_RE.search(n))
+
+def busy_recently(chat, uid):
+    t = BUSY_LAST.get((chat, uid))
+    return bool(t and time.time() - t < BUSY_REPEAT_WINDOW)
 FIXED_CHAT = ["أنا سراج.", "نعم، أنا سراج.", "تفضل، أنا سراج.", "أنا هنا."]
 
 # common slips when addressing a female (checked on normalized text)
@@ -617,12 +1193,57 @@ FEM_SYS = ("\nتنبيه صارم: المتحدثة أنثى. كل الرد بص
 
 REFUSE_RE = re.compile(r"الخدمة\s*(?:هاي\s*)?(?:مش|غير)\s*متوفر|ما\s*(?:بعرف|بعرفش|عندي\s*(?:معلومات|فكرة|علم)|اعرف|أعرف|بقدر\s*(?:أعرف|اعرف|أحكم|احكم|أخمن|اخمن|أخمّن|أعطيك|أحدد|اجزم|أجزم)|فيني\s*(?:أعرف|احكم|أحكم|أخمن))|لا\s*(?:أعرف|اعرف|أدري|ادري)|مش\s*(?:عارف|عارفة|متأكد|متأكدة)|ما\s*لقيت\s*معلومات|غير\s*(?:قادر|متأكد)")
 GUESS_SYS = "\nتنبيه صارم: ممنوع تماماً أي عبارة رفض أو عدم معرفة أو عدم قدرة على التخمين (زي: ما بعرف، ما بقدر أعرف، ما عندي معلومات، مش متأكد). أعطِ تخميناً أو رأياً مباشراً ومحدداً وواقعياً ومعقولاً بجملة وحدة قصيرة، مثلاً: «بقدّر عمره حوالي 25.» أو «برأيي هو منيح.»."
+MSA_MARK_RE = re.compile(r"تتوفر|يتوفر|يُرجى|يرجى|تجدر|بناءً على|بناء على|يمكنك|يمكنكم|ليس لدي|لم يتم"
+                           r"|بالإضافة إلى|على الرغم|فيما يتعلق|لا أملك|أعتذر|يتعين|ينبغي|المذكور|المذكورة"
+                           r"|حيث أن|إذ إن|حالياً|حاليا|أود أن|بصفتي|قم ب|يجب عليك")
+MSA_SWAPS = (("لا تتوفر لدي", "ما عندي"), ("لا أملك", "ما عندي"), ("ليس لدي", "ما عندي"),
+             ("حالياً", "هسا"), ("حاليا", "هسا"), ("يُرجى", "لو سمحت"), ("يرجى", "لو سمحت"),
+             ("يمكنك", "بتقدر"), ("يمكنكم", "بتقدروا"), ("لم يتم", "ما تم"), ("أعتذر", "بعتذر"),
+             ("بالإضافة إلى", "وكمان"), ("فيما يتعلق", "بخصوص"), ("على الرغم من", "مع إن"),
+             ("يجب عليك", "لازم"), ("قم ب", ""))
+QUOTE_RE = re.compile(r"قال |ﷺ|رضي الله|سورة|الحديث|رواه|آية|الآية")
+PLAIN_DIALECT_SYS = ("أعد صياغة النص بلهجة غزاوية بسيطة ودارجة، جُمل قصيرة، بنفس المعنى تماماً وبدون زيادة أو نقصان، "
+                     "وبدون فصحى رسمية وبدون مقدمات وبدون تعريف بالنفس. اكتب النص الجديد فقط.")
+
+def plain_swaps(t):
+    if not t: return t
+    for a, b in MSA_SWAPS:
+        t = t.replace(a, b)
+    return re.sub(r"\s{2,}", " ", t).strip()
+
+def dialect_pass(chat, t, who=None, uid=0, fem=False):
+    """Answers must sound like a man from Gaza, not a news bulletin."""
+    if not t: return t
+    if not MSA_MARK_RE.search(t) or QUOTE_RE.search(t):
+        return plain_swaps(t)
+    try:
+        r = ai(chat, t, system=PLAIN_DIALECT_SYS + (FEM_SYS if fem else ""), who=who, uid=uid)
+    except Exception as e:
+        print("dialect err", repr(e)[:80]); return plain_swaps(t)
+    r = (r or "").strip()
+    if r and not MSA_MARK_RE.search(r) and not QUOTE_RE.search(r):
+        return r
+    return plain_swaps(t)
+
 def ai_reply(chat, prompt, who=None, uid=0, fem=False, strong=False):
+    return dialect_pass(chat, _ai_reply_raw(chat, prompt, who=who, uid=uid, fem=fem, strong=strong),
+                        who=who, uid=uid, fem=fem)
+
+def _ai_reply_raw(chat, prompt, who=None, uid=0, fem=False, strong=False):
+    if temp_accuracy(chat):
+        # Never retry an honest uncertainty by telling the model to invent an answer.
+        calendar_data = hijri_calendar.context()
+        return ai(chat, prompt, system=FACT_SYSTEM + (FEM_SYS if fem else ""), who="\n".join(x for x in (who, calendar_data) if x), uid=uid, strong=strong)
     t = ai(chat, prompt, who=who, uid=uid, strong=strong)
     if t and REFUSE_RE.search(t):
         t2 = ai(chat, prompt, system=SYSTEM + GUESS_SYS + (FEM_SYS if fem else ""), who=who, uid=uid)
         if t2 and not REFUSE_RE.search(t2): t = t2
         elif t2: t = None  # still a refusal: drop it rather than send a refusal
+    if not t and time.time() - AI_WALL_TS > 60:
+        # One plain retry before falling back: a simple prompt often gets an answer where the styled one failed.
+        # Skipped right after a quota wall: another full pass would only delay the busy line.
+        try: t = ai(chat, prompt, system=PLAIN_RETRY_SYS + (FEM_SYS if fem else ""), who=who, uid=uid)
+        except Exception as e: print("plain retry err", repr(e)[:100])
     if False and t and fem and F_SLIP_RE.search(_norm(t)):
         t2 = ai(chat, prompt, system=SYSTEM + FEM_SYS, who=who, uid=uid)
         if t2: t = t2
@@ -774,8 +1395,10 @@ def make_card(text, sub="سراج"):
         raise
     return path
 
+IMAGE_ADMIN_ONLY_LINE = "الصور والتصاميم للمشرفين بس."
 MEDIA_REQ_RE = re.compile(
-    r"^(?:(?:بدي|بدنا|بدي منك|ممكن|بتقدر|أريد|اريد|أعطيني|اعطيني|عطيني|اعمل(?:لي|لنا)?|اعملي|هات(?:لي|لنا)?|جيب(?:لي|لنا)?|ابعث(?:لي|لنا)?|ابعت(?:لي|لنا)?|سوي(?:لي|لنا)?|ورجيني)\s+)*"
+    r"^(?:(?:بدي|بدنا|بدي منك|ممكن|بتقدر|أريد|اريد|أعطيني|اعطيني|عطيني|اعمل(?:لي|لنا)?|اعملي|هات(?:لي|لنا)?|جيب(?:لي|لنا)?|ابعث(?:لي|لنا)?|ابعت(?:لي|لنا)?|سوي(?:لي|لنا)?|ورجيني"
+    r"|(?:بدي|بدنا|ممكن|بتقدر)\s+(?:تصمم|تصممي|تعمل|تعملي|تسوي|تسويلي|ترسم|ترسمي)(?:\s+(?:لي|لنا|اللي|الي))?)\s+)*"
     r"(?P<kind>بطاقة|بطاقه|بطاقات|كرت|كروت|تصميم|تصاميم|صمم(?:لي|لنا)?|"
     r"صممي(?:لي|لنا)?|[أا]رسم(?:لي|لنا)?|رسم|رسمة|صورة|صوره|صور|لوحة|خلفية|لوجو|شعار|بوستر|بانر|logo|poster)"
     r"(?=\s|$)(?:\s+(?P<subject>.*))?$", re.I)
@@ -783,6 +1406,10 @@ CARD_KIND = {"بطاقة", "بطاقه", "بطاقات", "كرت", "كروت"}
 ART_KIND = {"صورة", "صوره", "صور", "ارسم", "أرسم", "ارسملي", "ارسملنا", "أرسملي", "أرسملنا", "رسم", "رسمة", "لوحة", "خلفية"}
 CARD_PREFIX = re.compile(r"^(?:بعبارة|بعباره|عبارة|عباره|مكتوب عليها|مكتوب فيها|بكلمات)(?:\s+|$)")
 SUBJECT_PREFIX = re.compile(r"^(?:لي|لنا|عن)(?:\s+|$)")
+SUBJECT_META = re.compile(r"(?:فيك|بتقدر|تقدر)?\s*(?:تصممها|تصممه|تصمملي|تصمم|تعملها|تعمله|تعملي|تسويها|تسويه|تسويلي)\s*(?:لي|الي|إلي|لنا)?\s*[؟?!.]*\s*$")
+CANNOT_IMAGE_RE = re.compile(r"(?:ما|مش)\s*(?:بقدر|بستطيع|بقدرش)\s*(?:أ|ا)?(?:صمم|رسم|عمل|ولّد|اولد|انشئ|أنشئ)"
+                            r"|بتعامل مع (?:النصوص|الكلام)|(?:أنا|انا)\s*(?:بوت\s*)?(?:نصي|للكلام)")
+IMAGE_HOWTO = "الصور بطلبها: اكتب «صورة …» وبعدها وصف قصير للي بدك اياه، وأنا بجهزها."
 DEFAULT_CARD = "كل يوم فرصة لبداية جديدة."
 ART_SURPRISE_RE = re.compile(r"(?:من ذوقك|على ذوقك|من اختيارك|على اختيارك|اختارلي|فاجئني)(?:\s+لو سمحت)?")
 SURPRISE_DIR = os.path.join(FONT_DIR, "surprise")
@@ -795,6 +1422,8 @@ def tg_image_request(q):
         return None
     kind = m["kind"].lower()
     subject = SUBJECT_PREFIX.sub("", m["subject"] or "", count=1).strip()
+    # «بدي اعمل صورة فيك تصممها الي؟» carries the ask inside the subject: drop it.
+    subject = SUBJECT_META.sub("", subject).strip().strip("؟?!.")
     design = kind not in ART_KIND
     card = kind in CARD_KIND or (design and (not subject or CARD_PREFIX.match(subject)))
     if card:
@@ -803,6 +1432,16 @@ def tg_image_request(q):
     if not design and (not subject or ART_SURPRISE_RE.fullmatch(_qn(subject))):
         return ("surprise", None, False)
     return ("img", subject, design)
+
+def image_request_reply(chat, uid, m, q, mid=None):
+    """Pictures and designs are for admins and the owner only; ordinary members get a short line."""
+    ir = tg_image_request(q)
+    if not ir: return None
+    if mid is None: mid = (m or {}).get("message_id")
+    if not is_admin(chat, uid, m): return send(chat, IMAGE_ADMIN_ONLY_LINE, mid)
+    if ir[0] == "card": return do_card(chat, ir[1], mid)
+    if ir[0] == "surprise": return do_surprise(chat, mid)
+    return do_image(chat, ir[1], mid, ir[2])
 
 def do_card(chat, text, mid):
     if len(text) > 220 or URL_RE.search(text):
@@ -1146,7 +1785,43 @@ def legacy_auto_quiet(chat):
         LEGACY_AUTO_QUIET[chat] = uget(f"siraj:mute:{chat}") == "1"
     return LEGACY_AUTO_QUIET[chat]
 
-RETIRED_MUTE_RE = re.compile(r"^(?:اسكت|اسكتي|اسكتو|سكوت|صمت|لا ترد|ما ترد|بلاش ترد|توقف عن الرد|وقف رد|ولا كلمة|فك الصمت|فك السكوت)(?:\s|$)")
+QUIET_CACHE = {}
+# Silence is owner-controlled only. These phrases used to be commands; now they do nothing at all.
+QUIET_COMMAND_NOOP_RE = re.compile(r"^(?:يا )?(?:اسكت|اسكتي|اسكتوا|سكوت|صمت|لا ترد|ما ترد|بلاش ترد|توقف عن الرد|وقف الرد|وقف رد|ولا كلمة|وقف سراج|اوقف سراج|فك الصمت|فك السكوت|فك السكات)(?:\s|$)")
+
+
+def quiet_group(chat):
+    """Admin-set silence for one group: no replies and no scheduled posts."""
+    now = time.time()
+    hit = QUIET_CACHE.get(chat)
+    if hit and now - hit[0] < 30: return hit[1]
+    try: quiet = uget(f"siraj:mute:{chat}") == "1"
+    except Exception: quiet = hit[1] if hit else False
+    QUIET_CACHE[chat] = (now, quiet)
+    LEGACY_AUTO_QUIET[str(chat)] = quiet
+    return quiet
+
+
+def set_quiet(chat, on):
+    QUIET_CACHE[chat] = (time.time(), bool(on))
+    LEGACY_AUTO_QUIET[str(chat)] = bool(on)
+    try:
+        if on: ucmd("SET", f"siraj:mute:{chat}", "1", checked=True)
+        else: ucmd("DEL", f"siraj:mute:{chat}", checked=True)
+    except Exception as e: print("quiet store err", type(e).__name__)
+
+
+def seed_quiet_chats(raw):
+    """Declarative silence list for the temporary build, applied at startup."""
+    for part in (raw or "").split(","):
+        part = part.strip()
+        if not re.fullmatch(r"-[1-9][0-9]{3,15}", part): continue
+        try:
+            ucmd("SET", f"siraj:mute:{part}", "1", checked=True)
+            QUIET_CACHE[int(part)] = (time.time(), True)
+            print("TEMP quiet group seeded", part, flush=True)
+        except Exception as e: print("quiet seed err", part, type(e).__name__)
+
 ADMIN_HINT = ("المتحدث مشرف في هالمجموعة: نفّذ طلبه المعقول بأدب وبدون نقاش (رد، توضيح، تغيير الأسلوب، صياغة إعلان للمجموعة...) "
               "وجاوب بجملة قصيرة. بس بحدود القواعد: ممنوع شتائم أو إساءة أو محتوى جنسي أو إيموجي، وما تخترع حقائق، وما تحكي سياسة أو وطن إلا إذا طلب صراحة.")
 
@@ -1275,7 +1950,7 @@ def ack(chat, kind="ok"):
     return a
 
 DEV_RE = re.compile(r"(?:مين|من|مَن|منو|ميين)\s*(?:هو\s*|هاد\s*)?(?:اللي\s*|الي\s*|الذي\s*)?(?:ب?رمج|طور|صمم|صنع|عمل|سوّ?ى|خلق|انشأ|أنشأ|ركب|كتب)(?:ك|ني|نا)|(?:مين|من|منو)\s*(?:هو\s*)?(?:مبرمج|مطور|صانع|مصمم|خالق|كبير|قائد|زعيم|رئيس|مدير|صاحب|مالك)(?:ك|ه)(?![\u0621-\u064A])|(?:مبرمجك|مطورك|صانعك|مصممك|كبيرك|قائدك|زعيمك|مين\s*ابوك|مين\s*أبوك)|who\s*(?:made|created|built|developed|programmed)\s*you|your\s*(?:developer|creator|programmer|leader)", re.I)
-DEV_REPLY = "مطوري ومبرمجي أبو عدي، وحسابه @hmoda2027."
+DEV_REPLY = f"مطوري ومبرمجي {OWNER_DISPLAY_NAME}."
 
 NOTICED = {}
 
@@ -1359,12 +2034,233 @@ INTRO = ("أهلين، أنا سراج. إذا بدكم أردّ على الند
          "صلاحيات زي حذف الرسائل اختيارية. للخطوات افتحوا الخاص معي، اضغطوا Start وبعدين اختاروا كيف تضيف سراج؟")
 def intro(chat):
     now = time.time()
-    if now - JOINED.get(chat, 0) < 120: return
-    JOINED[chat] = now
-    send(chat, INTRO)
+    with LOCK:
+        if now - JOINED.get(chat, 0) < 120: return
+        JOINED[chat] = now
+    # General DMs are off on the temporary host; don't send newcomers there.
+    send(chat, INTRO.split(" للخطوات", 1)[0] if TEMP_GROUP_LAUNCH else INTRO)
+
+OWNER_CHANNEL_USERNAME = '@SA3ED_2026'
+CHANNEL_REACTION = '\u2764'  # the owner asked for a heart only, on every post
+_CHAN_SEEN = {}
+
+def _chan_mark(chat_id, title):
+    try: ucmd('HSET', 'siraj:channels', str(chat_id), title or '')
+    except Exception as e: print('CHANNEL store err', repr(e)[:80])
+
+def _chan_known(chat_id):
+    try: return ucmd('HGET', 'siraj:channels', str(chat_id)) is not None
+    except Exception: return False
+
+def log_group_roles():
+    """Print the bot's real role in every group it serves, straight from getChatMember."""
+    for gid in sorted(DISCUSSION_GROUP_IDS):
+        try:
+            r = (tg('getChatMember', chat_id=gid, user_id=BOT_ID, request_timeout=10).get('result') or {})
+            st = r.get('status')
+            rights = ','.join(k.replace('can_', '') for k in ('can_delete_messages', 'can_restrict_members', 'can_pin_messages', 'can_invite_users') if r.get(k))
+            print('GROUP role', gid, 'bot=' + str(st), 'rights=' + (rights or '-'), flush=True)
+        except Exception as e:
+            print('GROUP role err', gid, repr(e)[:80], flush=True)
+
+
+def register_owner_channel():
+    """Resolve the owner's channel and confirm both he and the bot are admins there."""
+    try:
+        res = (tg('getChat', chat_id=OWNER_CHANNEL_USERNAME, request_timeout=10).get('result') or {})
+        cid = res.get('id')
+        if not cid:
+            print('CHANNEL lookup failed', OWNER_CHANNEL_USERNAME, flush=True); return
+        b = (tg('getChatMember', chat_id=cid, user_id=BOT_ID, request_timeout=10).get('result') or {}).get('status')
+        o = (tg('getChatMember', chat_id=cid, user_id=VERIFIED_DEVELOPER_ID, request_timeout=10).get('result') or {}).get('status')
+        ready = b in ('administrator', 'creator') and o in ('administrator', 'creator')
+        print('CHANNEL owner channel', cid, (res.get('title') or '')[:30], 'bot=' + str(b), 'owner=' + str(o), 'ready=' + str(ready), flush=True)
+        if ready: _chan_mark(cid, res.get('title'))
+    except Exception as e:
+        print('CHANNEL lookup err', repr(e)[:120], flush=True)
+
+def _next_reaction(chat_id):
+    return CHANNEL_REACTION
+
+DISCUSSION_GROUP_ID = -1002897504659  # «مناقشات | غزة تجمعنا», the discussion group of the owner's channel
+DISCUSSION_GROUP_IDS = {DISCUSSION_GROUP_ID, -1002161571875}  # + «رسائل المساعدات النقدية و الغذائية» (@rasael2024)
+
+DISCUSSION_DELAY = 1.5   # the owner wants the reaction to land a second and a half after the comment
+DISCUSSION_GAP = 0.5     # between two reactions, to stay under the chat's rate limit
+# He wants reactions only where he is named or mentioned, not behind every comment.
+BOT_MENTION_RE = re.compile(r'@SERAG2029_BOT|\u0633\u0631\u0627\u062C', re.I)
+# A member can tell him to stop reacting to their messages.
+REACT_OPTOUT_WORDS = ('لا تتفاعل', 'لا تتفاعلي', 'بلاش تفاعل', 'بلا تفاعل', 'ما بدي تفاعل', 'ما بدها تفاعل',
+                      'وقف تفاعل', 'اوقف تفاعل', 'أوقف تفاعل', 'ما تحط تفاعل', 'بطل تفاعل', 'لا تحط تفاعل')
+_OPTOUT_MEM = {}
+
+def _optout_key(chat, uid):
+    return 'siraj:reactopt:%s:%s' % (chat, uid)
+
+OPTOUT_FRESH_LEGACY = 64800  # a flag written by an older build keeps its place only while it is recent
+
+def _clear_optout(key):
+    try: ucmd('DEL', key)
+    except Exception as e: print('CHANNEL optout clear err', repr(e)[:60], flush=True)
+    print('CHANNEL optout cleared', key, flush=True)
+
+def react_opted_out(chat, uid):
+    if not uid: return False
+    if _OPTOUT_MEM.get((chat, uid), 0) > time.time(): return True
+    key = _optout_key(chat, uid)
+    try: v = ucmd('GET', key)
+    except Exception: return False
+    if not v: return False
+    try: ts = int(v)
+    except (TypeError, ValueError): ts = 0
+    if ts > 1000000000:  # a real epoch second, not the old bare "1"
+        if time.time() - ts < 86400: return True
+        _clear_optout(key); return False
+    # No timestamp: a flag from an older build. Honour it while its own expiry is still fresh,
+    # otherwise it was left behind without a matching request and must clear itself.
+    try: ttl = int(ucmd('TTL', key))
+    except (TypeError, ValueError): ttl = -1
+    except Exception: ttl = -1
+    if ttl == -1 or ttl < OPTOUT_FRESH_LEGACY:
+        _clear_optout(key); return False
+    return True
+
+def set_react_optout(chat, uid):
+    _OPTOUT_MEM[(chat, uid)] = time.time() + 86400
+    try: ucmd('SET', _optout_key(chat, uid), str(int(time.time())), 'EX', 86400)
+    except Exception as e: print('CHANNEL optout store err', repr(e)[:60], flush=True)
+
+# Telegram only accepts its own reaction set; every emoji below is from that set.
+# Order matters: grief first, then anger, then the lighter moods.
+REACTION_RULES = (
+    ('\U0001F494', ('الله يرحم', 'يرحمه', 'يرحمها', 'وفاه', 'توفي', 'توفيت', 'مات ', 'استشهاد', 'استشهد', 'شهيد',
+                     'جنازه', 'عزا', 'حسبي الله', 'ظلم', 'مظلوم', 'وجع', 'حزن', 'حزين', 'بكاء', 'بكيت', 'خساره',
+                     'فراق', 'مكسور', 'تعبان', 'موت', 'ميت', 'فقدت', 'الله يعين')),
+    ('\U0001F621', ('غضب', 'حقير', 'يلعن', 'حقد', 'كرهت', 'كرهني', 'زهقت', 'طفشت', 'سئمت', 'مليت', 'منرفز', 'زعلان', 'زعل', 'عصبي', 'قهر', 'مقهور',
+                     'استفزاز', 'وقح', 'اسكت', 'بلاش', 'مضايق', 'مخنوق', 'طفشت', 'حرق دمي', 'سيء', 'بغيض')),
+    ('\U0001F923', ('هههه', 'ههه', 'ضحك', 'بضحك', 'نكته', 'هبل', 'فرفش', 'مسخره', 'كوميديا', 'بموت من الضحك',
+                     'بتضحك', 'مضحك')),
+    ('\U0001F389', ('مبروك', 'بالنجاح', 'نجحت', 'نجح', 'تخرج', 'عقبال', 'تبارك الله', 'تهانينا')),
+    ('\U0001F3C6', ('فزت', 'فائز', 'جائزه', 'كسبت', 'الاول', 'بطل الدوري')),
+    ('\U0001F64F', ('شكرا', 'مشكور', 'تسلم', 'يعطيك العافيه', 'جزاك الله', 'بارك الله فيك', 'الله يسعدك', 'يسلمو')),
+    ('\U0001F64F', ('يارب', 'اللهم', 'ان شاء الله', 'ربنا يوفق', 'الله يوفق', 'دعاء', 'امين', 'يا رب', 'الله يفرج')),
+    ('\U0001F970', ('مساء الخير', 'مساء النور', 'صباح الخير', 'صباح النور', 'يسعد مساكم', 'يسعد صباحكم', 'اهلا', 'هلا', 'مرحبا')),
+    ('\U0001F60D', ('حلو كتير', 'جميل', 'يا سلام', 'روعه', 'تحفه', 'قمر', 'بجنن', 'نايس')),
+    ('\U0001F44F', ('ما شاء الله', 'شاطر', 'بطل', 'ممتاز', 'مبدع', 'عاش', 'تحياتي', 'برافو')),
+    ('\U0001F4AF', ('بالزبط', 'بالضبط', 'ميه الميه', 'صح لسانك', 'كلامك صح', 'اتفق معك')),
+    ('\U0001F44D', ('صح', 'صحيح', 'تمام', 'اكيد', 'معك حق', 'ايوه', 'نعم', 'موافق')),
+    ('\U0001F631', ('معقول', 'شو هاد', 'مصدوم', 'صدمه', 'عجيب', 'ما توقعت', 'لا حول')),
+    ('\U0001F628', ('خوف', 'خايف', 'رعب', 'قلق', 'خطر', 'مقلق')),
+    ('\U0001F92E', ('مقرف', 'قرف', 'زفت', 'قذر', 'كريه')),
+    ('\U0001F525', ('عاجل', 'حماس', 'نار', 'جديد', 'قوي', 'خطير', 'انجاز')),
+    ('\U0001F440', ('شو صار', 'شوفوا', 'شوفو', 'انتبهوا', 'خبر جديد')),
+)
+
+# The sender's own emoji is the clearest signal there is; mirror it when Telegram accepts it.
+EMOJI_MIRROR = {
+    '\U0001F602': '\U0001F923', '\U0001F605': '\U0001F923', '\U0001F606': '\U0001F923', '\U0001F923': '\U0001F923',
+    '\U0001F62D': '\U0001F494', '\U0001F622': '\U0001F494', '\U0001F494': '\U0001F494', '\U0001F972': '\U0001F494',
+    '\U0001F621': '\U0001F621', '\U0001F620': '\U0001F621', '\U0001F92C': '\U0001F621',
+    '\u2764': '\u2764', '\U0001F60D': '\U0001F60D', '\U0001F970': '\U0001F970', '\U0001F60A': '\u2764',
+    '\U0001F44F': '\U0001F44F', '\U0001F44D': '\U0001F44D', '\U0001F64F': '\U0001F64F',
+    '\U0001F389': '\U0001F389', '\U0001F525': '\U0001F525', '\U0001F631': '\U0001F631', '\U0001F628': '\U0001F628',
+    '\U0001F92E': '\U0001F92E', '\U0001F440': '\U0001F440', '\U0001F3C6': '\U0001F3C6', '\U0001F4AF': '\U0001F4AF',
+}
+
+# Telegram only accepts its own reaction set; every emoji below is from that set.
+def _reaction_text(text):
+    t = re.sub(r'[\u064B-\u0652]', '', (text or ''))
+    t = re.sub(r'[\u0623\u0625\u0622]', '\u0627', t).replace('\u0649', '\u064A').replace('\u0629', '\u0647')
+    return re.sub(r'\s+', ' ', t).strip()
+
+def reaction_for(text):
+    """Pick a reaction from what the comment says. Anything unclear gets the heart."""
+    raw = text or ''
+    t = _reaction_text(raw)
+    if not t: return CHANNEL_REACTION
+    # Grief outranks everything, even a laughing emoji in the same line.
+    for w in REACTION_RULES[0][1]:
+        if w in t: return REACTION_RULES[0][0]
+    for ch in raw:
+        if ch in EMOJI_MIRROR: return EMOJI_MIRROR[ch]
+    for emoji, words in REACTION_RULES[1:]:
+        for w in words:
+            if w in t: return emoji
+    if '?' in raw or '\u061F' in raw or re.search(r'(?:^|\s)(?:شو|كيف|ليش|وين|متى|كم|مين|هل)(?:\s|$)', t):
+        return '\U0001F914'
+    return CHANNEL_REACTION
+_DISCUSSION_QUEUE = queue.Queue(maxsize=300)
+_DISCUSSION_WORKER = [None]
+
+def _discussion_worker():
+    while True:
+        cid, mid, due, emoji = _DISCUSSION_QUEUE.get()
+        try:
+            wait = due - time.time()
+            if wait > 0: time.sleep(min(wait, 15))
+            r = tg('setMessageReaction', chat_id=cid, message_id=mid, reaction=[{'type': 'emoji', 'emoji': emoji}], request_timeout=10)
+            print('CHANNEL discussion reaction', cid, mid, emoji, 'ok=' + str(bool(r.get('ok'))), flush=True)
+            time.sleep(DISCUSSION_GAP)
+        except Exception as e:
+            print('CHANNEL discussion err', repr(e)[:80], flush=True)
+        finally:
+            _DISCUSSION_QUEUE.task_done()
+
+def react_discussion_post(m):
+    """Queue a heart on a member's message in the discussion group; it lands two seconds later."""
+    chat = m.get('chat') or {}
+    if chat.get('id') not in DISCUSSION_GROUP_IDS: return False
+    if m.get('is_automatic_forward') or m.get('sender_chat'): return False
+    sender = m.get('from') or {}
+    if not sender or sender.get('is_bot'): return False
+    mid = m.get('message_id')
+    if not mid: return False
+    text = m.get('text') or m.get('caption') or ''
+    uid = sender.get('id')
+    flat = _reaction_text(text)
+    if any(w in flat for w in REACT_OPTOUT_WORDS):
+        set_react_optout(chat['id'], uid)
+        print('CHANNEL react optout', uid, flush=True)
+        return False
+    if react_opted_out(chat['id'], uid): return False
+    replied_to = (m.get('reply_to_message') or {}).get('from') or {}
+    if not (BOT_MENTION_RE.search(text) or (BOT_ID and replied_to.get('id') == BOT_ID)):
+        return False  # only where he is named, mentioned, or answered
+    emoji = reaction_for(text)
+    worker = _DISCUSSION_WORKER[0]
+    if worker is None or not worker.is_alive():
+        worker = threading.Thread(target=_discussion_worker, daemon=True, name='chan-heart')
+        worker.start(); _DISCUSSION_WORKER[0] = worker
+    try:
+        _DISCUSSION_QUEUE.put_nowait((chat['id'], mid, time.time() + DISCUSSION_DELAY, emoji))
+    except queue.Full:
+        print('CHANNEL discussion queue full', mid, flush=True)
+    return True
+
+def on_channel_post(post):
+    chat = post.get('chat') or {}
+    if chat.get('type') != 'channel': return
+    cid = chat.get('id'); mid = post.get('message_id')
+    if not cid or not mid or post.get('edit_date'): return
+    if not _chan_known(cid):
+        print('CHANNEL post from unregistered channel', cid, (chat.get('title') or '')[:30], flush=True)
+        return
+    emoji = _next_reaction(cid)
+    r = tg('setMessageReaction', chat_id=cid, message_id=mid, reaction=[{'type': 'emoji', 'emoji': emoji}], request_timeout=10)
+    print('CHANNEL reaction', cid, mid, emoji, 'ok=' + str(bool(r.get('ok'))), flush=True)
 
 def on_member(cmu):
     c = cmu["chat"]
+    if c["type"] == "channel":
+        new = cmu.get("new_chat_member", {}).get("status")
+        fr = cmu.get("from", {})
+        if new in ("administrator", "creator") and fr.get("id") == VERIFIED_DEVELOPER_ID:
+            _chan_mark(c["id"], c.get("title"))
+            print('CHANNEL added by owner', c["id"], (c.get("title") or "")[:30], flush=True)
+        elif new in ("left", "kicked"):
+            try: ucmd('HDEL', 'siraj:channels', str(c["id"]))
+            except Exception: pass
+        return
     if c["type"] not in ("group", "supergroup"): return
     old = cmu.get("old_chat_member", {}).get("status"); new = cmu.get("new_chat_member", {}).get("status")
     fr = cmu.get("from", {})
@@ -1394,12 +2290,122 @@ def audio_request(q):
 
 
 GREETINGS = ("هيني معك، احكي.", "يا هلا، شو عندك؟", "معك، تفضّل.", "هلا والله، قول.", "سامعك، شو في؟")
+WARM_REPLY_STYLE = (" كل رد لازم يكون بصياغة مختلفة عن ردودك السابقة لنفس الشخص: ممنوع نفس الجملة أو نفس البداية. خلي نبرتك لطيفة وطبيعية، وردّ على السؤال نفسه. عبارات مثل حياك الله ويعطيك العافية ومن عيوني بتناسب الموقف أحياناً، مش بكل رد. "
+                    "ابدأ بالمعلومة أو الجواب، مش بتحية محفوظة. لا تعد بعمل ما بتقدر تعمله ولا تستبدل الجواب بمجاملة. إذا سألوك عن قريتك أو مكانك، قول إنك من غزة وساكن بمخيم النصيرات. ممنوع تكتب اسم مالك البوت أو لقب «يا مديري ومطوّري» أو أي لقب ملكية؛ هالألقاب للمالك وحده.")
 GREETED_LAST = {}
+OWNER_SPECIAL_GREETED = OrderedDict()
+_SALUTATION = re.compile(r'(?:هلا(?: والله| وسهلا)?|اهلا(?: وسهلا)?|اهلين|يا هلا(?: والله)?|مرحبا(?: فيك)?|مرحبتين|هاي|سلام|سلام عليكم|السلام عليكم(?: ورحمه الله(?: وبركاته)?)?|وعليكم السلام(?: ورحمه الله(?: وبركاته)?)?|صباح (?:الخير|النور|الورد)|مسا(?:ء)? (?:الخير|النور|الورد)|كيفك(?: اليوم)?|كيف حالك|شو اخبارك|يعطيك العافيه|حياك الله|hi|hello|hey|good morning|good evening)')
+
+def _greeting_answer(q, chat):
+    n = re.sub(r'[^\w\s]', ' ', _qn(q), flags=re.UNICODE)
+    n = re.sub(r'\s+', ' ', n).strip()
+    if not _SALUTATION.fullmatch(n): return None
+    if n in ('سلام','سلام عليكم') or n.startswith('السلام عليكم'): return 'وعليكم السلام ورحمة الله وبركاته.'
+    if n.startswith('وعليكم السلام'): return 'أهلين، حيّاك الله.'
+    if n.startswith('صباح ') or n=='good morning': return 'صباح النور.'
+    if n.startswith(('مسا ','مساء ')) or n=='good evening': return 'مساء النور.'
+    if n.startswith(('كيفك','كيف حالك','شو اخبارك')): return 'تمام، يعطيك العافية.'
+    if n=='يعطيك العافيه': return 'الله يعافيك.'
+    return bare_name_greeting(chat)
+
+OWNER_LOCATION_QUESTIONS = {
+    'شو اسم قريتك', 'ايش اسم قريتك', 'ما اسم قريتك', 'اسم قريتك', 'من وين انت', 'انت من وين',
+    'من وين', 'من اين انت', 'وين ساكن', 'وين انت ساكن', 'انت وين ساكن', 'وين بتسكن', 'اي بلد انت منها',
+}
+OWNER_LOCATION_REPLY = 'ساكن بغزة، بمخيم النصيرات.'
+
+# When someone asks about THEIR OWN village or where they are from, he guesses a Gaza area
+# playfully instead of telling them they have none. A guess, never a claimed fact.
+ASKER_ORIGIN_RE = re.compile(r'(?:شو|ايش|إيش|ما|ش\u064fو)\s*اسم\s*قر(?:يتي|يتنا|يتك)|قر(?:يتي|يتنا)|من\s*وين\s*(?:انا|احنا)|انا\s*من\s*وين|وين\s*(?:ساكن|ساكنه|ساكنة)|اصل(?:ي|نا)\s*من\s*وين|من\s*اي\s*منطقه\s*انا|انا\s*من\s*اي\s*منطقه|من\s*وين\s*حضرتك|بلدي\s*وين')
+GAZA_NORTH = ('جباليا', 'بيت لاهيا', 'بيت حانون', 'أم النصر',
+              'مدينة غزة', 'الرمال', 'الشجاعية', 'الزيتون', 'الشيخ رضوان', 'الصبرة', 'تل الهوا',
+              'الشاطئ', 'النصر', 'التفاح', 'الدرج', 'التركمان', 'حي الأمل')
+GAZA_MIDDLE = ('النصيرات', 'البريج', 'المغازي', 'دير البلح', 'الزوايدة', 'المخيم الجديد', 'المصدر',
+               'وادي السلقا', 'القرارة', 'بني سهيلا', 'عبسان الكبيرة', 'خزاعة', 'الفخاري')
+GAZA_SOUTH = ('خان يونس', 'تل السلطان', 'الشابورة', 'المواصي', 'السلام', 'الزهور', 'المشروع', 'الجنينة',
+              'قيزان النجار', 'قيزان أبو رشوان', 'البرازيل', 'بني عبيد',
+              'رفح', 'الشوكة', 'يبنا', 'السعودي', 'البيوك', 'المطار')
+GAZA_REGIONS = (GAZA_NORTH, GAZA_MIDDLE, GAZA_SOUTH)
+GAZA_AREAS = GAZA_NORTH + GAZA_MIDDLE + GAZA_SOUTH
+_AREA_MEM = {}
+
+def guess_area(chat, uid):
+    """Each guess jumps region: north, then middle, then south, then round again."""
+    try:
+        n = ucmd('INCR', 'siraj:areaguess:%s:%s' % (chat, uid))
+        if n is None: raise RuntimeError('no store')
+        n = int(n) - 1
+    except Exception:
+        n = _AREA_MEM.get((chat, uid), 0)
+        _AREA_MEM[(chat, uid)] = n + 1
+    region = GAZA_REGIONS[n % len(GAZA_REGIONS)]
+    return region[(n // len(GAZA_REGIONS)) % len(region)]
+
+def asker_origin_answer(chat, uid):
+    return guess_area(chat, uid) + '.'
+
+WRONG_GUESS_WORDS = ('لا', 'لأ', 'لاء', 'غلط', 'خطا', 'خطأ', 'مش صح', 'مو صح', 'مش هي', 'مو هي',
+                     'مش هيك', 'مو هيك', 'مش صحيح', 'مو صحيح', 'لا غلط', 'غلط غلط')
+
+def wrong_guess_reply(m):
+    """A short «لا» / «غلط» answering his own guessed area: guess another one."""
+    replied = m.get('reply_to_message') or {}
+    if not BOT_ID or (replied.get('from') or {}).get('id') != BOT_ID: return None
+    guessed = _reaction_text(replied.get('text') or '').strip(' .!')
+    if guessed not in GAZA_AREAS: return None
+    said = _reaction_text(m.get('text') or '').strip(' \u061F?!.\u060C')
+    if said in WRONG_GUESS_WORDS: return True
+    return False
+SUBSTANTIVE_FALLBACK = 'ما وصلني جواب كافي لهالسؤال هسّا. وضّحلي شو بدك بالضبط منه وبجاوبك.'
+PLAIN_RETRY_SYS = ('أنت سراج، مساعد عربي بسيط وواضح. جاوب على السؤال مباشرة بجملتين أو ثلاث، '
+                   'بدون مقدمات وبدون اعتذار وبدون كلام عن نفسك. إذا السؤال يحتاج معلومة عامة، '
+                   'قولها بأبسط صيغة. بدون إيموجي.')
+
+
+BOT_IDENTITY = 'آه، أنا سراج، بوت على تلغرام، مش إنسان.'
+BOT_SELF_QUERY = re.compile(r"(?:^|\s)(?:(?:انت|انتا|انتي)\s+(?:(?:عن\s*جد|جد|فعلا|حقا)\s+)?|(?:عن\s*جد|جد|فعلا|حقا|يعني)\s+|هل\s+(?:(?:انت|انتا|انتي)\s+)?)(?:بوت|روبوت|ذكاء اصطناعي)(?:\s+(?:عن\s*جد|جد|ولا\s*(?:لا|انسان|بشر)))?$")
+FAITH_Q = re.compile(r"(?<!\w)(?:القران|قران|سوره|ايات|ايه (?:الكرسي|من|عن|رقم|[0-9])|حديث (?:نبوي|صحيح|ضعيف|رواه)|صحه حديث|هل حديث|احاديث|رواه|البخاري|فتوي|افتاء|شرعا|حرام|حلال|يجوز|فقه|فريضه|تفسير|دعاء|زكاه|صيام|الوضوء)(?!\w)")
+RULING_Q = re.compile(r"(?:حكم|فتو|افتاء|شرعا|حرام|حلال|يجوز|فريضه|فقه|مذهب)")
+QURAN_COUNT_Q = re.compile(r"^(?:(?:كم|قديش|اديش) (?:هو )?(?:عدد )?|(?:شو|ايش|ما) عدد )(?P<unit>سور|سوره|صوره) (?:في |ب)?(?:القران(?: الكريم)?|المصحف)$")
+QURAN_COUNT_SPELLING = re.compile(r"(?<!\w)ب?القر(?:اء)?ان(?!\w)")
+FAITH_UNCERTAIN = 'ما قدرت أتحقّق من مصدر موثوق لهالسؤال هسّا، وما بدي أنسب نص أو حكم للدين من غير تحقق.'
+
+
+def fact_route(q):
+    calendar_answer = hijri_calendar.computed_date_route(q)
+    if calendar_answer: return calendar_answer, 'computed calendar'
+    n = re.sub(r'\s+', ' ', _qn(q).strip(' ؟?!.،')).strip()
+    if n in ('بوت','روبوت','ذكاء اصطناعي') or BOT_SELF_QUERY.search(n) or re.search(r'\b(?:are you|r u) (?:really )?(?:an? )?(?:bot|robot|ai)$',n):
+        return BOT_IDENTITY,'identity'
+    normalized_quran = QURAN_COUNT_SPELLING.sub('القران', n)
+    count = QURAN_COUNT_Q.fullmatch(normalized_quran)
+    if count:
+        prefix = 'إذا قصدك عدد السور، ' if count['unit'] == 'صوره' else ''
+        return f'{prefix}القرآن الكريم فيه {len(SURAHS)} سورة. المصدر: فهرس سور القرآن الكريم.', 'known Quran fact'
+    if not FAITH_Q.search(normalized_quran): return None
+    if QURAN_ASK_RE.search(n) and not re.search(r'\b(?:شو|ايش|كم|تفسير|معن[يى]|نص|حكم|هل|اكتب\w*)\b',n):
+        if re.search(r'\b(?:تلاوه|بصوت|صوت|سمعن[يي]|اسمع|شغل\w*)\b',n) or re.fullmatch(r'(?:(?:بدي|هات|اعطيني) )?(?:سوره [^؟?]+|ايه الكرسي)',n):
+            return None
+    if RULING_Q.search(n): return 'ما بقدر أعطيك حكم ديني من غير ما أتحقّق من مصدر موثوق. الأفضل تسأل دار إفتاء أو عالم موثوق.', 'religious ruling uncertainty'
+    return FAITH_UNCERTAIN, 'religious source uncertainty'
+
+
+def owner_bare_greeting(chat):
+    now = time.monotonic()
+    with LOCK:
+        last = OWNER_SPECIAL_GREETED.get(chat)
+        if last is None or now - last >= 14400:
+            OWNER_SPECIAL_GREETED[chat] = now
+            OWNER_SPECIAL_GREETED.move_to_end(chat)
+            if len(OWNER_SPECIAL_GREETED) > 500: OWNER_SPECIAL_GREETED.popitem(last=False)
+            return OWNER_GREETING
+    return bare_name_greeting(chat)
 
 def bare_name_greeting(chat):
     with LOCK:
         last = GREETED_LAST.get(chat)
-        pick = random.choice([line for line in GREETINGS if line != last])
+        options = GREETINGS + ("حياك الله، يعطيك العافية.",) if temp_reply_experience(chat) else GREETINGS
+        pick = random.choice([line for line in options if line != last])
         if len(GREETED_LAST) > 600: GREETED_LAST.clear()
         GREETED_LAST[chat] = pick
         return pick
@@ -1424,10 +2430,56 @@ ACTIVITY_RE = re.compile(r"^(?:(?:بدي|بدنا|اعمل|بلش|ابد[اأ]|�
 def activity_request(q):
     return bool(ACTIVITY_RE.search(q))
 
+_SENT_LOG = {}
+
+def send_canned(chat, text, mid=None, alts=(), skip_within=60, vary_within=600):
+    """Never send the identical canned line twice in a row: skip an instant repeat, reword a recent one."""
+    now = time.time()
+    log = [(t, x) for (t, x) in _SENT_LOG.get(chat, []) if now - t < 1800]
+    same = [t for (t, x) in log if x == text]
+    if same and now - max(same) < skip_within:
+        _SENT_LOG[chat] = log[-19:]
+        return None
+    if alts and same and now - max(same) < vary_within:
+        fresh = [a for a in alts if a not in [x for (_, x) in log[-6:]]]
+        text = random.choice(fresh or list(alts))
+    log.append((now, text))
+    _SENT_LOG[chat] = log[-20:]
+    return send(chat, text, mid)
+
+QUIZ_TYPE_ALTS = (
+    "حدّد نوع المسابقة وأنا بجهزها: جغرافيا، رياضة، دين، تاريخ، لغة، رياضيات، أو «سراج مسابقة» للمنوّعات.",
+    "ما عرفت أي نوع بدك. اكتب النوع مع كلمة مسابقة، مثلاً: جغرافيا، رياضة، دين، تاريخ، لغة، أو رياضيات.",
+)
+
+ADMIN_QUIZ_ALTS = (
+    "الأسئلة والفوازير جاهزة للمشرفين. أي مشرف بيفتح جولة، وأي حدا بيقدر يجاوب بالجولة الشغّالة.",
+    "جاهز لأسئلة المشرفين وفوازيرهم. الجولة الشغّالة مفتوحة للجميع للإجابة.",
+)
+
 def activity_denied(chat, mid):
-    return send(chat, "بدء الأسئلة والفوازير للمشرفين. بتقدر تجاوب وتشارك بأي جولة شغّالة.", mid)
+    return send_canned(chat, "بدء الأسئلة والفوازير للمشرفين. بتقدر تجاوب وتشارك بأي جولة شغّالة.", mid, alts=ADMIN_QUIZ_ALTS, skip_within=90)
 
 def on_message(m):
+    react_discussion_post(m)  # a heart on the member's message; the reply flow below still runs
+    prev = getattr(TLS, 'exact_reply_target', None)
+    prev_owner = getattr(TLS, 'owner_flourish', False)
+    prev_uid = getattr(TLS, 'current_uid', 0)
+    sender = m.get('from') or {}
+    TLS.owner_flourish = bool(is_verified_developer(sender)) and not m.get('sender_chat')
+    TLS.current_uid = sender.get('id') or 0
+    TLS.exact_reply_target = None
+    if temp_reply_experience(m['chat']['id']) and m['chat']['type'] in ('group', 'supergroup'):
+        name = _telegram_sender_full_name(m)
+        if name: TLS.exact_reply_target = (m['chat']['id'], m['message_id'], m['from']['id'], name)
+    try: return _on_message_with_reply_context(m)
+    finally:
+        TLS.exact_reply_target = prev
+        TLS.owner_flourish = prev_owner
+        TLS.current_uid = prev_uid
+
+
+def _on_message_with_reply_context(m):
     chat = m["chat"]["id"]; mid = m["message_id"]
     if quiz_owner_stats(m): return
     if OWNER_ID and m.get("from", {}).get("id") == OWNER_ID and m["chat"]["type"] == "private" and (m.get("text") or "").strip().lower() == "diag":
@@ -1455,6 +2507,18 @@ def on_message(m):
     text = m.get("text") or m.get("caption") or ""
     if not text: return
     group = m["chat"]["type"] in ("group", "supergroup")
+    # The owner's second group (@rasael2024) answers like «غزة تجمعنا». Empty OPEN_GROUP keeps
+    # the old meaning: every group is open.
+    open_groups = {OPEN_GROUP, -1002161571875} if OPEN_GROUP else set()
+    if group and temp_accuracy(chat) and open_groups and chat not in open_groups:
+        return  # private mode: every group except the open groups stays silent
+    if not group and temp_accuracy(chat) and (m.get("from") or {}).get("id") != OWNER_ID:
+        # Strangers get one polite notice and nothing after it.
+        if private_notice_once((m.get("from") or {}).get("id")):
+            return send(chat, PRIVATE_NOTICE)
+        return
+    if group and quiet_group(chat):
+        return  # owner-set silence: nothing at all goes out in this group
     if group:
         # A member can withdraw photo permission even during a silent contest.
         if addressed(m) and avatar_optin_command(m, strip_name(text), silent=chat in CONTESTS or _contest_message_was_quiet(m)):
@@ -1514,18 +2578,53 @@ def on_message(m):
 def _reply_to_addressed_message(m, text, q):
     chat = m["chat"]["id"]; mid = m["message_id"]
     developer = is_verified_developer(m.get("from") or {}) and not m.get("sender_chat")
+    if developer:
+        line = owner_daily_praise(chat, _telegram_sender_full_name(m) or clean_name((m.get('from') or {}).get('first_name')))
+        if line: TLS.owner_praise = line
     ctx = getattr(TLS, 'admin_reply_context', None)
     if ctx is not None and _admin_form_command(ctx, q): return
     if ((m.get('sender_chat') or {}).get('id') == chat and _qn(q).strip(' ؟?!.،') in PREFERENCE_COMMANDS):
         return send(chat,'لاختيار الصيغة، خاطبني من حسابك الشخصي مش كمشرف مجهول.',mid)
+    new_style = temp_reply_experience(chat)
     if (not q and any(w.lower() in text.lower() for w in NAME_WORDS + ["@" + BOT_USERNAME])) or (developer and _quiz_words(q) in {"", "هلا", "مرحبا", "اهلين", "السلام عليكم", "سلام"}):
         if ctx is not None: ctx.bare = True
-        return send(chat, OWNER_GREETING if developer else bare_name_greeting(chat), mid)
+        if developer:
+            if getattr(TLS, 'owner_praise', ''): return send(chat, BARE_CALL_REPLY, mid)
+            return send_plain(chat, BARE_CALL_REPLY, mid)
+        # Verified admins get the warm address on a bare call; everyone else one plain useful line.
+        if ctx is not None and activity_allowed(chat, m.get('from', {}).get('id', 0), m):
+            return send_without_name(chat, BARE_CALL_REPLY, mid)
+        return send_plain(chat, BARE_CALL_REPLY, mid)
+    if temp_accuracy(chat):
+        greeting = _greeting_answer(q,chat)
+        if greeting is not None:
+            # Pure greetings never hit the model or get a factual-uncertainty prefix.
+            if ctx is not None: ctx.bare = True
+            result = send(chat,greeting,mid)
+            if TEMP_ACCURACY_TEST_CHAT == chat and result and result.get('ok'):
+                print('TEMP GREETING delivered',mid,flush=True)
+            return result
+    if new_style and _qn(q).strip(' ؟?!.،') in OWNER_LOCATION_QUESTIONS:
+        return send(chat, OWNER_LOCATION_REPLY, mid)
+    if new_style and ASKER_ORIGIN_RE.search(_qn(q)):
+        return send(chat, asker_origin_answer(chat, (m.get('from') or {}).get('id', 0)), mid)
+    if new_style and wrong_guess_reply(m):
+        return send(chat, asker_origin_answer(chat, (m.get('from') or {}).get('id', 0)), mid)
+    w = weather_route(q)
+    if w: return send(chat, w, mid)
+    if temp_accuracy(chat):
+        decision = fact_route(q)
+        if decision is not None:
+            answer, kind = decision
+            result = send(chat, answer, mid)
+            if TEMP_ACCURACY_TEST_CHAT == chat and result and result.get('ok'):
+                print('TEMP FACT delivered', kind, mid, flush=True)
+            return result
     uid = m.get("from", {}).get("id", 0)
     adm = m["chat"]["type"] in ("group", "supergroup") and is_admin(chat, uid, m)
     if m["chat"]["type"] in ("group", "supergroup"):
-        if adm and RETIRED_MUTE_RE.search(q.strip()):
-            return send(chat, "وضع سكوت سراج اتلغى. بضل أردّ لما تناديني.", mid)
+        if QUIET_COMMAND_NOOP_RE.search(_qn(q).strip()):
+            return  # silence phrases are no longer commands: no effect, no reply
         if adm and admin_command(m, q): return
         if not adm and (admin_target(m)[0] or re.search(r"@[A-Za-z0-9_]{4,32}", m.get("text") or "")) and (UNDO_RE.search(_norm(q)) or BAN_RE.search(_norm(q)) or RESTRICT_RE.search(_norm(q)) or DELETE_RE.search(_norm(q))): return  # moderation commands from non-admins are ignored
         if adm:
@@ -1537,7 +2636,7 @@ def _reply_to_addressed_message(m, text, q):
     nm = clean_name(m.get("from", {}).get("first_name"))
     g = gender_of({"id": uid, "first_name": nm}, text)
     first = not is_met(chat, uid)
-    place_ok = bool(PLACE_RE.search(q))
+    place_ok = temp_accuracy(chat) or bool(PLACE_RE.search(q))
     if not first and nm:
         hh = load_hist(chat, uid)  # scrub stored name so the model stops reusing it
         for e in hh:
@@ -1545,20 +2644,21 @@ def _reply_to_addressed_message(m, text, q):
                 if nm in p.get("text", ""):
                     p["text"] = p["text"].replace(nm, "الشخص")
     ghint = {"f": "أنثى: خاطبها بصيغة المؤنث العادية (إنتِ، تعبانة) بدون أي كشكشة، يعني ممنوع «كي» بآخر الكلمات (قل بدك وعندك وعليك مش بدّكي وعندكي وعليكي)", "m": "ذكر: خاطبه بصيغة المذكر (إنتَ، بدَّك، تعبان)", "": "الجنس غير معروف: خاطبه بصيغة المذكر افتراضياً (إنتَ، بدّك، عندك) وبدون أي ألقاب قرابة، ولا تستعمل المؤنث نهائياً"}[g]
-    who = ("[المتحدث: %s، %s]" % (nm, ghint)) if (first and nm) else ("[المتحدث: %s]" % ghint)
+    name_is_local = temp_reply_experience(chat) and m['chat']['type'] in ('group', 'supergroup')
+    who = ("[المتحدث: %s، %s]" % (nm, ghint)) if (first and nm and not name_is_local) else ("[المتحدث: %s]" % ghint)
+    if temp_reply_experience(chat): who += WARM_REPLY_STYLE
+    if name_is_local: who += ' لا تخمّن أو تذكر اسم المتحدث في نص جوابك.'
     if adm: who = who[:-1] + "، " + ADMIN_HINT + "]"
+    _place = place_context(q)
+    if _place: who += " " + _place
     urls = [u for u in URL_RE.findall(text) if any(s in u for s in VID_SITES)]
     private = m["chat"]["type"] == "private"
     if private and q.startswith("/start"):
         welcome(chat, uid)
         return
     if DEV_RE.search(_norm(q)) or DEV_RE.search(q): return human_send(chat, DEV_REPLY, mid)
-    if HELP_RE.search(_qn(q)): return send(chat, HELP_TEXT, mid)
-    _ir = tg_image_request(q)
-    if _ir:
-        if _ir[0] == "card": return do_card(chat, _ir[1], mid)
-        if _ir[0] == "surprise": return do_surprise(chat, mid)
-        return do_image(chat, _ir[1], mid, _ir[2])
+    if HELP_RE.search(_qn(q)): return send(chat, HELP_TEXT + (HELP_ADMIN if adm else ""), mid)
+    if tg_image_request(q): return image_request_reply(chat, uid, m, q, mid)
     if quran_request(m, q): return
     audio = audio_request(q)
     if audio is not None:
@@ -1592,15 +2692,40 @@ def _reply_to_addressed_message(m, text, q):
     except Exception: pass
     if NEWS_RE.search(q):
         try:
-            t = news_reply(q, ghint)
+            t = news_reply(q, ghint + ("\n" + hijri_calendar.context() if temp_accuracy(chat) else ""))
             t = re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]", "", t).strip()
             return human_send(chat, kas(t) if g == "f" else masc(t), mid)
         except Exception as e: print("news err", repr(e))
     print("ai reply route", chat, mid)
-    t = ai_reply(chat, q or "مرحبا", who=who, uid=uid, fem=(g == "f")) if q else None
-    out = finalize_reply(chat, uid, nm, t or (random.choice(FIXED_CHAT) if not q else BUSY_MSG), first, place_ok)
-    if developer:
+    depth = temp_accuracy(chat) and bool(re.search(r"(?:[؟?].+[؟?]|اشرح|بالتفصيل|بالخطوات|قارن|analy[sz]e|explain|step.by.step|compare)", q, re.I))
+    if depth: budget = 2000
+    elif len(q) <= 60: budget = 220
+    elif len(q) <= 160: budget = 500
+    else: budget = 1200
+    t = ai_reply(chat, q or "مرحبا", who=who, uid=uid, fem=(g == "f"), **({"strong": True} if depth else {})) if q else None
+    if t and CANNOT_IMAGE_RE.search(t):
+        return send(chat, IMAGE_HOWTO, mid)  # never answer a request with a capability refusal
+    if t: LAST_REPLY[(chat, uid)] = t.strip()
+    # No canned line for statements or complaints, and never two busy lines in a row to one person.
+    if not t and q and not (is_question_text(q) and not busy_recently(chat, uid)):
+        return
+    # A missing model answer means the service is busy, not that Siraj lacks the answer.
+    if (new_style or temp_accuracy(chat)) and q:
+        # The fallback explains a missing answer; a statement or a compliment gets the short natural line instead.
+        empty = BUSY_MSG if not t else (SUBSTANTIVE_FALLBACK if is_question_text(q) else None)
+    else:
+        empty = None
+    out = finalize_reply(chat, uid, nm, t or (random.choice(FIXED_CHAT) if not q else (empty or BUSY_MSG)), first, place_ok, add_name=not name_is_local, on_empty=empty, src=q)
+    out = strip_self_intro(out, q)
+    if not out: return  # nothing left but a self-introduction: send nothing
+    if developer and not new_style:
         return human_send(chat, OWNER_GREETING + " " + masc(out), mid)
+    if not t and q:
+        # The busy line is a service notice, not an answer: no name, no honorific.
+        previous_plain = getattr(TLS, 'plain_reply', False)
+        TLS.plain_reply = True
+        try: return human_send(chat, kas(out) if g == "f" else masc(out), mid)
+        finally: TLS.plain_reply = previous_plain
     human_send(chat, kas(out) if g == "f" else masc(out), mid)
 
 SEEN = OrderedDict(); INFLIGHT = set(); SHUTTING = False
@@ -1610,6 +2735,8 @@ WEBHOOK_SLOTS = threading.BoundedSemaphore(WEBHOOK_LIMIT)
 WEBHOOK_WORKERS = ThreadPoolExecutor(max_workers=16, thread_name_prefix="telegram")
 
 def queue_update(upd):
+    if PILOT_GATE is not None and not PILOT_GATE.admits(upd): return False
+    if TEMP_GROUP_LAUNCH and not admits_fresh_group_update(upd, TEMP_FRESH_SINCE, POLLS.__contains__, VERIFIED_DEVELOPER_ID, BOT_ID): return False
     global WEBHOOK_QUEUED
     with LOCK:
         if SHUTTING or not WEBHOOK_SLOTS.acquire(blocking=False): return False
@@ -1645,7 +2772,11 @@ def is_dup(uid_, durable=False):
             SEEN.popitem(last=False)
         if uid_ in SEEN: return True
         SEEN[uid_] = now
-    if durable and UP_URL and UP_TOK:  # preserve dedup across restarts for commands and votes
+    if durable and TCP_STORE is not None:
+        try:
+            if ucmd("SET", f"siraj:upd:{uid_}", "1", "EX", 900, "NX", checked=True) is None: return True
+        except Exception: pass
+    if durable and TCP_STORE is None and UP_URL and UP_TOK:  # preserve dedup across restarts for commands and votes
         try:
             r = requests.get(f"{UP_URL}/set/siraj:upd:{uid_}/1/EX/900/NX", headers={"Authorization": f"Bearer {UP_TOK}"}, timeout=4)
             data = r.json()
@@ -1655,6 +2786,8 @@ def is_dup(uid_, durable=False):
     return False
 
 def handle(upd):
+    if PILOT_GATE is not None and not PILOT_GATE.admits(upd): return
+    if TEMP_GROUP_LAUNCH and not admits_fresh_group_update(upd, TEMP_FRESH_SINCE, POLLS.__contains__, VERIFIED_DEVELOPER_ID, BOT_ID): return
     message = upd.get("message") or {}
     # Routine group messages do not require a network round-trip before routing.
     important = "poll_answer" not in upd and (not message or (bool(message.get("chat")) and addressed(message)))
@@ -1681,6 +2814,7 @@ def _handle(upd):
         if "message" in upd: on_message(upd["message"])
         elif "callback_query" in upd: on_callback(upd["callback_query"])
         elif "my_chat_member" in upd: on_member(upd["my_chat_member"])
+        elif "channel_post" in upd: on_channel_post(upd["channel_post"])
         elif "poll_answer" in upd: on_poll_answer(upd["poll_answer"])
     except Exception as e:
         import traceback; print("handle err", repr(e), traceback.format_exc()[-600:])
@@ -1873,9 +3007,17 @@ def _finish_contest_state(chat):
 
 
 def send_html(chat, text, reply_to=None):
-    kw = dict(chat_id=chat, text=noemo(text)[:4000], parse_mode="HTML", disable_web_page_preview=True)
-    if reply_to: kw["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
-    return tg("sendMessage", **kw)
+    rendered = noemo(text)
+    name, name_key, name_state = _claim_group_reply_name(chat, reply_to)
+    if name:
+        escaped = _html.escape(name)
+        if name_key and len(rendered) + len(escaped) + 8 > 4000:
+            _finish_group_reply_name({'suppressed':True},name_key,name_state,chat,reply_to)
+            name_key = name_state = None
+        else: rendered = _add_direct_address(rendered, escaped)
+    kw = dict(chat_id=chat, text=rendered[:4000], parse_mode="HTML", disable_web_page_preview=True)
+    if reply_to: kw["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": not bool(name_key)}
+    return _finish_group_reply_name(tg("sendMessage", **kw),name_key,name_state,chat,reply_to)
 
 def mention(uid, name):
     return '<a href="tg://user?id=%s">%s</a>' % (uid, _html.escape(str(name or "مشارك")))
@@ -2368,7 +3510,7 @@ def contest_command(m, q, adm):
         # Legacy category spelling variants remain valid outside the guide.
         cat = contest_cat(topic)
     if topic and topic not in _CONTEST_TOPICS and topic not in _QUIZ_MIXED and not cat:
-        send(chat, "ما عرفت نوع المسابقة. جرّب: سيارات، مدن، حساب، جغرافيا، عمر، حياة، جماد، أشياء، منازل، رياضة أو طب. أو جرّب طعام، طقس، فضاء، تطبيقات، أغاني أو مسلسلات. اكتب «سراج مسابقة» للمنوّعات.", mid)
+        send_canned(chat, "ما عرفت نوع المسابقة. جرّب: سيارات، مدن، حساب، جغرافيا، عمر، حياة، جماد، أشياء، منازل، رياضة أو طب. أو جرّب طعام، طقس، فضاء، تطبيقات، أغاني أو مسلسلات. اكتب «سراج مسابقة» للمنوّعات.", mid, alts=QUIZ_TYPE_ALTS, skip_within=45)
         return True
     contest_start(chat, mid, n, cat); return True
 
@@ -2607,7 +3749,7 @@ def player_rank_command(m, q):
         send(chat, "اكتب الأمر من حسابك عشان أجيب رتبتك إنت.", mid)
         return True
     if not allowed(chat, "player_title", 8): return True
-    if not UP_URL or not UP_TOK:
+    if not has_datastore():
         send(chat, "ترتيب اللاعبين مش متاح هسا. جرّب بعد شوي.", mid)
         return True
     result = ucmd("HMGET", f"siraj:pts:{chat}", uid)
@@ -2849,6 +3991,7 @@ def nudge_lurkers(chat):
     sched_mark_done(chat, "nudge")
 
 def scheduler_tick(now, completed):
+    if TEMP_WEBHOOK_GUARD: return
     day = day_key(now)
     due = [job for job, hour, start, stop, weekday in SCHED_WINDOWS
            if now.hour == hour and start <= now.minute < stop and (weekday is None or now.weekday() == weekday)
@@ -2921,7 +4064,7 @@ def maybe_auto_reply(m, text):
     who = ("[المتحدث: %s، %s]" % (nm, GHINT[g])) if (first and nm) else ("[المتحدث: %s]" % GHINT[g])
     t2 = ai_reply(chat, strip_name(text), who=who, uid=uid, fem=(g == "f"))
     if not t2: return
-    out = finalize_reply(chat, uid, nm, t2, first)
+    out = finalize_reply(chat, uid, nm, t2, first, src=text)
     human_send(chat, kas(out) if g == "f" else masc(out), m["message_id"])
 
 # ---------- settings + help ----------
@@ -2930,24 +4073,13 @@ POSTS_ON_RE = re.compile(r"(شغل|فعل|رجع|ارجع).*(منشورات|بو
 NUDGE_OFF_RE = re.compile(r"(وقف|اوقف|طفي|عطل|الغ|الغي|بطل).*(نكز|المنكز)")
 NUDGE_ON_RE = re.compile(r"(شغل|فعل|رجع|ارجع).*(نكز|المنكز)")
 HELP_RE = re.compile(r"(?<![\u0621-\u064A])(اوامر|الاوامر|الأوامر|شو بتعمل|شو بتعرف تعمل|مميزات|خدماتك)(?![\u0621-\u064A])")
-HELP_TEXT = ("أنا سراج. هاي أهم خدماتي:\n"
-             "- المسابقات: «مسابقة 10» للمشرفين، ومع فئة مثل «مسابقة دينية 8». ترتيب الفائزين حسب عدد الإجابات الصحيحة، مش السرعة.\n"
-             "- سؤال سريع: المشرف بيكتب «سراج سؤال»، والكل بقدر يجاوب.\n"
-             "- فزورة: المشرف بيفتحها بـ «سراج فزورة»، وأول جواب صحيح بيكسب نقطة.\n"
-             "- نكتة: اكتب «نكتة» وبسمعك واحدة.\n"
-             "- الأغاني والأناشيد: اكتب «الأغاني المتاحة» أو «الأناشيد المتاحة». الملفات المتاحة بتوصلك صوت داخل تلغرام (بالخاص أو بمجموعة فيها 50 عضو أو أقل).\n"
-             "- التصاميم: اكتب «بطاقة» مع كلماتك، أو اطلب «تصميم بوستر» واذكر فكرته.\n"
-             "- الصور: اكتب «صورة من ذوقك» لصورة جاهزة، أو صف الصورة اللي بدك تولّدها، مثل «صورة غروب على البحر».\n"
-             "- القرآن: «بدي سورة الكهف» أو «آية الكرسي» صوت بتلاوة العفاسي.\n"
-             "- الأخبار: اسألني «شو آخر الأخبار؟».\n"
-             "- المشرف بيفتح تحدّي لما يردّ على رسالة لاعب ويكتب «سراج تحدي». القبول للمتحدّى.\n"
-             "- المشرف بقدر يحدد الموضوع: «سراج أريد مسابقة في الحساب» أو «سراج مسابقة سيارات». كمان في مدن، جغرافيا، عمر، حياة، جماد، أشياء ومنازل. أثناء المسابقة سراج ما بيرد على النداء، والجواب من الاستطلاع.\n"
-             "- دوري الفرق: المشرف بيفعّله، واللاعب بختار «سراج فريق الزيتون» أو «سراج فريق البحر».\n"
-             "- المشرف بيفتح جولة وسائط بـ «سراج سؤال صورة» أو «سراج سؤال صوت».\n"
-             "- بعد الجولة، اكتب «سراج إعادة السؤال» للمراجعة بدون نقاط.\n"
-             "- اكتب «سراج رتبتي» عشان تعرف نقاطك ولقبك.\n"
-             "- اكتب «سراج ترتيب الأسبوع» لأوّل ثلاثة بدوري المسابقات. كل إثنين بنبلّش من الصفر، وبنكرّم بطل الأسبوع الماضي.\n"
-             "- المشرف يتحكم بالمنشورات التلقائية بـ «وقف المنشورات» و«شغل المنشورات»، وبالنكز بـ «وقف النكز» و«شغل النكز».")
+HELP_TEXT = ("اسألني على راحتك. وهاد الجاهز إذا بدك: «نكتة» بسمعك نكتة، "
+             "«الأغاني المتاحة» أو «الأناشيد المتاحة» بوصلك اللي موجود، "
+             "و«بدي سورة الكهف» أو «آية الكرسي» بتلاوة. "
+             "وإذا المشرف فتح مسابقة أو فزورة، جاوب عليها عادي.")
+HELP_ADMIN = (" وللمشرفين: «مسابقة 10» أو «سراج مسابقة <موضوع>»، «سراج فزورة»، «سراج سؤال»، "
+              "«سراج تحدي» بالرد على رسالة اللاعب، التصاميم بـ«بطاقة» أو «تصميم بوستر» أو وصف صورة، "
+              "و«وقف المنشورات»/«شغل المنشورات».")
 
 # ---------- Siraj Android app endpoint ----------
 APP_WHO = "[المتحدث: الجنس غير معروف: خاطبه بصيغة المذكر افتراضياً (إنتَ، بدّك، عندك) وبدون أي ألقاب قرابة، ولا تستعمل المؤنث نهائياً. اسم المتحدث غير معروف: ممنوع تخمّن أو تخترع اسم، ولا تنادِه بأي اسم]"
@@ -2966,7 +4098,7 @@ APP_PERSONAS = {
 }
 
 DEV_APP_RE = re.compile(r"تطوير\s+(محمد\s*حمدان|ابو\s*عدي)|مين\s*(طور|عمل|صنع|برمج|سوى).{0,16}(تطبيق|سراج|اب)|مين\s*(المطور|المبرمج)")
-DEV_APP_REPLY = "تطبيق سراج من تطوير محمد حمدان (أبو عدي)."
+DEV_APP_REPLY = f"تطبيق سراج من تطوير {OWNER_DISPLAY_NAME}."
 IMG_RE = re.compile(r"صور[ةه]?|رسم[ةه]?|ارسم|لوحة|خلفية|تصميم|صمم|لوجو|شعار|بوستر|بانر|\blogo\b|\bposter\b")
 DESIGN_RE = re.compile(r"تصميم|صمم|لوجو|شعار|بوستر|بانر|\blogo\b|\bposter\b|انفوجراف")
 IMG_FILLER_RE = re.compile(r"^(?:لو سمحت|لو سمحتي|ممكن|بده|بدها|بدي|بدنا|اريد|هات|هاتي|جيب|جيبي|جيبلي|جيبلنا|عطيني|اعطيني|طلعلي|طلعيلي|وريني|ورجيني|فرجيني|اعملي|اعمل|سويلي|سوي|ارسم|ارسمي|ارسميلي|صمم|صممي|صمملي|تقدر|بتقدر|تجيبلي|بتجيبلي)\s+")
@@ -2986,14 +4118,14 @@ def app_image_subject(q):
 
 def app_image_prompt(subject):
     """Arabic subject -> short English prompt via Gemini; subject itself as fallback."""
-    if not GEMINI: return subject
+    if not gemini_keys(): return subject
     body = {"contents": [{"role": "user", "parts": [{"text":
         "Convert this Arabic image request into a short English image-generation prompt (keywords only, no explanation, max 20 words): " + subject[:200]}]}],
         "generationConfig": {"maxOutputTokens": 60, "temperature": 0.2}}
     for model in ("gemini-flash-lite-latest", "gemini-flash-latest"):
         try:
             r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                              headers={"x-goog-api-key": GEMINI}, json=body, timeout=15)
+                              headers={"x-goog-api-key": current_gemini_key()}, json=body, timeout=15)
             t = "".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"] if not p.get("thought")).strip()
             if t: return t
         except Exception as e: print("app img prompt err", model, repr(e))
@@ -3080,7 +4212,7 @@ def app_reply(uid, q, persona="serious"):
 
 def app_transcribe(b64, mime):
     """Voice message -> Arabic transcript via Gemini audio. '' = silence, None = error."""
-    if not GEMINI: return None
+    if not gemini_keys(): return None
     body = {"contents": [{"role": "user", "parts": [
         {"text": "انسخ الكلام اللي بالتسجيل الصوتي حرفياً بالعربية بدون ترجمة وبدون أي تعليق أو شرح. إذا ما في كلام واضح أبداً جاوب بكلمة وحدة: صمت."},
         {"inline_data": {"mime_type": mime, "data": b64}}]}],
@@ -3088,7 +4220,7 @@ def app_transcribe(b64, mime):
     for model in ("gemini-flash-latest", "gemini-flash-lite-latest"):
         try:
             r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                              headers={"x-goog-api-key": GEMINI}, json=body, timeout=30)
+                              headers={"x-goog-api-key": current_gemini_key()}, json=body, timeout=30)
             t = "".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"] if not p.get("thought")).strip()
             if t == "صمت": return ""
             if t: return t
@@ -3124,6 +4256,8 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
     def do_GET(self):
+        if TEMP_WEBHOOK_GUARD and self.path != "/healthz":
+            self.send_response(404); self.end_headers(); return
         if self.path == "/maintenance/round-drain": return self.maintenance()
         if self.path == "/healthz":
             commit = os.getenv("RENDER_GIT_COMMIT", "")
@@ -3144,8 +4278,14 @@ class H(BaseHTTPRequestHandler):
         self.send_response(200); self.end_headers(); self.wfile.write(b"ok siraj")
     def do_HEAD(self): self.send_response(200); self.end_headers()
     def do_POST(self):
+        if TEMP_WEBHOOK_GUARD and self.path != f"/hook/{SECRET}":
+            self.send_response(404); self.end_headers(); return
         if self.path == "/maintenance/round-drain": return self.maintenance(write=True)
+        if TEMP_WEBHOOK_GUARD and (not PRIVATE_HOOK_HEADER or not hmac.compare_digest(self.headers.get("X-Telegram-Bot-Api-Secret-Token", ""), PRIVATE_HOOK_HEADER)):
+            self.send_response(403); self.end_headers(); return
         n = int(self.headers.get("Content-Length", 0))
+        if TEMP_WEBHOOK_GUARD and (n < 1 or n > 262144):
+            self.send_response(400); self.end_headers(); return
         if self.path.startswith("/app/") and n > 8000000:
             self.send_response(413); self.end_headers(); return
         body = self.rfile.read(n)
@@ -3214,9 +4354,25 @@ class H(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     me = tg("getMe")["result"]; BOT_USERNAME = me["username"]; BOT_ID = me["id"]
+    seed_quiet_chats(os.environ.get("SIRAJ_TEMP_QUIET_CHATS", ""))
+    if TEMP_GROUP_LAUNCH: print("TEMP GROUP and owner DM launch ready", flush=True)
+    try: register_owner_channel()
+    except Exception as e: print("CHANNEL register err", repr(e)[:120], flush=True)
+    try: log_group_roles()
+    except Exception as e: print("GROUP role err", repr(e)[:120], flush=True)
     host = os.environ.get("RENDER_EXTERNAL_URL")
+    if not host:
+        domain = os.environ.get("RAILWAY_PUBLIC_DOMAIN", "").strip()
+        host = "https://" + domain if domain else None
     if host:
-        print(tg("setWebhook", url=f"{host}/hook/{SECRET}", allowed_updates=["message", "callback_query", "my_chat_member", "poll_answer"], drop_pending_updates=False))
+        # Always re-register: without channel_post here Telegram never sends channel posts,
+        # and the temporary build must keep the same webhook it already serves.
+        # The handler rejects any POST without the secret header, so it must be registered with it.
+        hook = {"url": f"{host}/hook/{SECRET}",
+                "allowed_updates": ["message", "callback_query", "my_chat_member", "poll_answer", "channel_post"],
+                "drop_pending_updates": False}
+        if PRIVATE_HOOK_HEADER: hook["secret_token"] = PRIVATE_HOOK_HEADER
+        print("WEBHOOK set", tg("setWebhook", **hook), flush=True)
     threading.Thread(target=scheduler_loop, daemon=True).start()
     threading.Thread(target=keepalive_loop, daemon=True).start()
     def activity_loop():
