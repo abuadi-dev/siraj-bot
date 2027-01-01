@@ -11,6 +11,7 @@ from round_guard import RoundGuard
 from gaza_places import GAZA_PRIDE, place_context, asked_about_place
 import start_guide
 import hijri_calendar
+import adhkar
 from media_clues import AUDIO as AUDIO_CLUES, PICTURES as PHOTO_CLUES, image_clue
 from duel import Duels
 from question_rotate import Rotation, question_id
@@ -881,6 +882,18 @@ def self_masc(t):
     return t
 # A name's decorative emoji must not ride inside the address: «يا أم حموده 🤍 ، ...» (537415).
 EMOJI_COMMA_RE = re.compile("\\s*[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U0001F1E6-\U0001F1FF\uFE0F\u200D]+\\s*([\u060C,])")
+# Model slips that reached a group: fix the wording that actually went wrong.
+KNOWN_TEXT_SCRUBS = (
+    (re.compile(r"بك\s+أمحينا"), "بك أمسينا"),
+    (re.compile(r"وقاي[ةه]\s+سور[ةه]"), "وقراءة سورة"),
+    (re.compile(r"وقاي[ةه]\s+القر[اآ]ن"), "وقراءة القرآن"),
+)
+def fix_known_text(t):
+    if not t: return t
+    for rx, rep in KNOWN_TEXT_SCRUBS:
+        t = rx.sub(rep, t)
+    return t
+
 def tidy_address(t):
     if not t: return t
     t = EMOJI_COMMA_RE.sub(lambda m: m.group(1), t)
@@ -889,7 +902,7 @@ def tidy_address(t):
 
 
 def send(chat, text, reply_to=None, markup=None):
-    text = tidy_address(self_masc(strip_market_phrase(text)))
+    text = tidy_address(self_masc(strip_market_phrase(fix_known_text(text))))
     plain = bool(getattr(TLS, 'plain_reply', False))
     no_name = plain or bool(getattr(TLS, 'no_name_address', False))
     owner_line = getattr(TLS, 'owner_praise', '')
@@ -2399,6 +2412,8 @@ def fact_route(q):
     if count:
         prefix = 'إذا قصدك عدد السور، ' if count['unit'] == 'صوره' else ''
         return f'{prefix}القرآن الكريم فيه {len(SURAHS)} سورة. المصدر: فهرس سور القرآن الكريم.', 'known Quran fact'
+    fixed = adhkar.route(n)
+    if fixed: return fixed
     if not FAITH_Q.search(normalized_quran): return None
     if QURAN_ASK_RE.search(n) and not re.search(r'\b(?:شو|ايش|كم|تفسير|معن[يى]|نص|حكم|هل|اكتب\w*)\b',n):
         if re.search(r'\b(?:تلاوه|بصوت|صوت|سمعن[يي]|اسمع|شغل\w*)\b',n) or re.fullmatch(r'(?:(?:بدي|هات|اعطيني) )?(?:سوره [^؟?]+|ايه الكرسي)',n):
