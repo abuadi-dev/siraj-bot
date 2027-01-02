@@ -142,6 +142,16 @@ class ChannelFooter(unittest.TestCase):
             self.assertEqual(any(m == "editMessageText" for m, _ in self.sent),
                              self.counters.get("siraj:footercount:-1002626697787", 0) % 3 == 1)
 
+
+    def test_a_post_that_cannot_take_the_footer_does_not_use_up_its_turn(self):
+        for _ in range(2):
+            photo = {"chat": {"id": bot.FOOTER_CHANNEL_ID, "type": "channel"}, "message_id": 900, "date": 1}
+            bot.on_channel_post(photo)          # caption-less photos are left alone
+        self.assertNotIn("siraj:footercount:-1002626697787", self.counters)
+        self.sent.clear()
+        bot.on_channel_post(self.post(text="خبر"))
+        self.assertTrue(any(m == "editMessageText" for m, _ in self.sent))
+
     def test_other_channels_get_nothing(self):
         post = self.post()
         post["chat"]["id"] = -1009999999999

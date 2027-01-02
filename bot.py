@@ -2336,8 +2336,9 @@ def _footer_turn(cid):
     return n % FOOTER_EVERY == 1
 
 
-def add_share_footer(post):
-    """Append the channel footer to one post. Leaves the post alone if it already has it."""
+def add_share_footer(post, respect_turn=False):
+    """Append the channel footer to one post. Leaves the post alone if it already has it.
+    respect_turn applies the one-in-three rule; it is skipped when repairing an edited post."""
     cid = post.get("chat", {}).get("id"); mid = post.get("message_id")
     text = post.get("text"); caption = post.get("caption")
     base, method, original = None, None, []
@@ -2354,6 +2355,7 @@ def add_share_footer(post):
     if re.search(r"(?:https?://|t\.me/|www\.)", base, re.I):
         print("CHANNEL footer skipped, post already has a link", cid, mid, flush=True)
         return False
+    if respect_turn and not _footer_turn(cid): return False
     footer, extra = channel_footer(base)
     body = base + "\n\n" + footer
     limit = TEXT_LIMIT if method == "editMessageText" else CAPTION_LIMIT
@@ -2392,9 +2394,9 @@ def on_channel_post(post):
     emoji = _next_reaction(cid)
     r = tg('setMessageReaction', chat_id=cid, message_id=mid, reaction=[{'type': 'emoji', 'emoji': emoji}], request_timeout=10)
     print('CHANNEL reaction', cid, mid, emoji, 'ok=' + str(bool(r.get('ok'))), flush=True)
-    if cid == FOOTER_CHANNEL_ID and _footer_turn(cid):
+    if cid == FOOTER_CHANNEL_ID:
         try:
-            if add_share_footer(post): _footer_mark(cid, mid)
+            if add_share_footer(post, respect_turn=True): _footer_mark(cid, mid)
         except Exception as e: print('CHANNEL footer err', repr(e)[:120], flush=True)
 
 def on_member(cmu):
