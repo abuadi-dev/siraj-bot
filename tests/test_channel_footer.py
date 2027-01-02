@@ -134,13 +134,13 @@ class ChannelFooter(unittest.TestCase):
         self.assertEqual(self.sent, [])
 
 
-    def test_the_footer_goes_on_one_post_out_of_three(self):
+    def test_the_footer_alternates(self):
         for _ in range(4):
             self.sent.clear()
             bot.on_channel_post(self.post(text="خبر"))
             self.assertTrue(self.sent)                      # the reaction always goes on
             self.assertEqual(any(m == "editMessageText" for m, _ in self.sent),
-                             self.counters.get("siraj:footercount:-1002626697787", 0) % 3 == 1)
+                             self.counters.get("siraj:footercount:-1002626697787", 0) % 2 == 1)
 
 
     def test_a_post_that_cannot_take_the_footer_does_not_use_up_its_turn(self):

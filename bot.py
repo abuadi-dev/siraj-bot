@@ -2313,7 +2313,7 @@ def channel_footer(base):
     return footer, entities
 
 
-FOOTER_EVERY = 3          # the owner wants two posts skipped between footers
+FOOTER_EVERY = 2          # the owner wants the footer on one post and not the next
 
 
 def _footer_marked(cid, mid):
