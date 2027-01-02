@@ -46,10 +46,10 @@ class ChannelFooter(unittest.TestCase):
         bot.add_share_footer(self.post(text=text, entities=ents))
         kw = self.sent[-1][1]
         body = kw["text"]
-        first = kw["entities"][0]
-        self.assertEqual(first["type"], "bold")
-        self.assertEqual(u16slice(body, first["offset"], first["length"]), body)
-        self.assertEqual(len(kw["entities"]), 4)  # whole-post bold + hashtag + two links
+        bold = [e for e in kw["entities"] if e["type"] == "bold"]
+        self.assertEqual(len(bold), 1)
+        self.assertEqual(u16slice(body, bold[0]["offset"], bold[0]["length"]), body)
+        self.assertEqual(len(kw["entities"]), 5)  # kept italic + bold + hashtag + two links
 
     def test_caption_posts_use_edit_caption(self):
         post = {"chat": {"id": bot.FOOTER_CHANNEL_ID, "type": "channel"}, "message_id": 501,
@@ -83,6 +83,15 @@ class ChannelFooter(unittest.TestCase):
     def test_a_post_that_mentions_a_link_without_a_url_entity_is_left_alone(self):
         self.assertFalse(bot.add_share_footer(self.post(text="تفاصيل على t.me/SA3ED_2026")))
         self.assertEqual(self.sent, [])
+
+
+    def test_premium_custom_emoji_survives_the_edit(self):
+        post = self.post(text="🎯 خبر اليوم")
+        post["entities"] = [{"type": "custom_emoji", "offset": 0, "length": 2, "custom_emoji_id": "5368324170671202286"}]
+        self.assertTrue(bot.add_share_footer(post))
+        ents = self.sent[-1][1]["entities"]
+        self.assertEqual(ents[0]["type"], "custom_emoji")
+        self.assertEqual(ents[0]["custom_emoji_id"], "5368324170671202286")
 
     def test_other_channels_get_nothing(self):
         post = self.post()
