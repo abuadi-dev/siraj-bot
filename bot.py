@@ -2288,7 +2288,7 @@ FOOTER_CHANNEL_ID = -1002626697787          # «مساعدات ووظائف غز
 FOOTER_CHANNEL_URL = "https://t.me/SA3ED_2026"
 FOOTER_WHATSAPP_URL = "https://whatsapp.com/channel/0029Vb5OCXnJ3jut4GHMvd1r"
 FOOTER_LINES = ("━━━━━━━━━━━━━━", "#مساعدات_ووظائف_غزة",
-                "قناة التلجرام", "للمشاركة في قناة الواتساب إضغط هنا")
+                "قناة التلجرام", "للمشاركة في قناة الواتساب إضغط هنا 💬")
 CAPTION_LIMIT = 1024
 TEXT_LIMIT = 4096
 
