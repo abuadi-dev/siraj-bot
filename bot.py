@@ -2323,6 +2323,13 @@ def add_share_footer(post):
         base, entities, method = caption, list(post.get("caption_entities") or []), "editMessageCaption"
     if base is None: return False
     if FOOTER_LINES[2] in base: return False
+    # Owner's rule (2 Jan): a post that already carries a link is left exactly as it is.
+    if any(e.get("type") in ("text_link", "url") or (e.get("url") or "").startswith("http") for e in entities):
+        print("CHANNEL footer skipped, post already has a link", cid, mid, flush=True)
+        return False
+    if re.search(r"(?:https?://|t\.me/|www\.)", base, re.I):
+        print("CHANNEL footer skipped, post already has a link", cid, mid, flush=True)
+        return False
     footer, extra = channel_footer(base)
     body = base + "\n\n" + footer
     limit = TEXT_LIMIT if method == "editMessageText" else CAPTION_LIMIT

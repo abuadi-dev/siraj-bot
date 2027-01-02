@@ -37,8 +37,8 @@ class ChannelFooter(unittest.TestCase):
         self.assertEqual(links[bot.FOOTER_WHATSAPP_URL], "للمتابعة عبر واتساب اضغط هنا 💬")
 
     def test_original_entities_are_kept(self):
-        text = "رابط التسجيل هنا"
-        ents = [{"type": "text_link", "offset": 13, "length": 4, "url": "https://example.org/x"}]
+        text = "التسجيل مفتوح اليوم"
+        ents = [{"type": "bold", "offset": 0, "length": 8}]
         bot.add_share_footer(self.post(text=text, entities=ents))
         kw = self.sent[-1][1]
         self.assertEqual(kw["entities"][0], ents[0])
@@ -63,6 +63,18 @@ class ChannelFooter(unittest.TestCase):
         post = {"chat": {"id": bot.FOOTER_CHANNEL_ID, "type": "channel"}, "message_id": 502,
                 "caption": "ط" * 1010, "date": 1}
         self.assertFalse(bot.add_share_footer(post))
+        self.assertEqual(self.sent, [])
+
+
+    def test_a_post_that_already_has_a_link_is_left_alone(self):
+        linked = self.post(text="سجل من هنا https://example.org/form")
+        self.assertFalse(bot.add_share_footer(linked))
+        ents = [{"type": "text_link", "offset": 0, "length": 5, "url": "https://example.org/x"}]
+        self.assertFalse(bot.add_share_footer(self.post(text="سجل من هنا", entities=ents)))
+        self.assertEqual(self.sent, [])
+
+    def test_a_post_that_mentions_a_link_without_a_url_entity_is_left_alone(self):
+        self.assertFalse(bot.add_share_footer(self.post(text="تفاصيل على t.me/SA3ED_2026")))
         self.assertEqual(self.sent, [])
 
     def test_other_channels_get_nothing(self):
