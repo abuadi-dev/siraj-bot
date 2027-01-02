@@ -2356,7 +2356,13 @@ def on_channel_post(post):
     chat = post.get('chat') or {}
     if chat.get('type') != 'channel': return
     cid = chat.get('id'); mid = post.get('message_id')
-    if not cid or not mid or post.get('edit_date'): return
+    if not cid or not mid: return
+    if post.get('edit_date'):
+        # An admin editing the post replaces its text, footer included. Put the footer back.
+        if cid == FOOTER_CHANNEL_ID:
+            try: add_share_footer(post)
+            except Exception as e: print('CHANNEL footer err', repr(e)[:120], flush=True)
+        return
     if not _chan_known(cid):
         print('CHANNEL post from unregistered channel', cid, (chat.get('title') or '')[:30], flush=True)
         return
@@ -2943,6 +2949,7 @@ def _handle(upd):
         elif "callback_query" in upd: on_callback(upd["callback_query"])
         elif "my_chat_member" in upd: on_member(upd["my_chat_member"])
         elif "channel_post" in upd: on_channel_post(upd["channel_post"])
+        elif "edited_channel_post" in upd: on_channel_post(upd["edited_channel_post"])
         elif "poll_answer" in upd: on_poll_answer(upd["poll_answer"])
     except Exception as e:
         import traceback; print("handle err", repr(e), traceback.format_exc()[-600:])
@@ -4498,7 +4505,7 @@ if __name__ == "__main__":
         # and the temporary build must keep the same webhook it already serves.
         # The handler rejects any POST without the secret header, so it must be registered with it.
         hook = {"url": f"{host}/hook/{SECRET}",
-                "allowed_updates": ["message", "callback_query", "my_chat_member", "poll_answer", "channel_post"],
+                "allowed_updates": ["message", "callback_query", "my_chat_member", "poll_answer", "channel_post", "edited_channel_post"],
                 "drop_pending_updates": False}
         if PRIVATE_HOOK_HEADER: hook["secret_token"] = PRIVATE_HOOK_HEADER
         print("WEBHOOK set", tg("setWebhook", **hook), flush=True)

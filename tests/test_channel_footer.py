@@ -91,6 +91,20 @@ class ChannelFooter(unittest.TestCase):
         self.assertEqual(ents[0]["type"], "custom_emoji")
         self.assertEqual(ents[0]["custom_emoji_id"], "5368324170671202286")
 
+
+    def test_an_admin_edit_that_wipes_the_footer_gets_it_back(self):
+        post = self.post(text="الاحتلال ينفذ عملية نسف مباني شمال شرق مدينة غزة")
+        post["edit_date"] = 1798900000
+        bot.on_channel_post(post)
+        methods = [m for m, _ in self.sent]
+        self.assertIn("editMessageText", methods)
+
+    def test_an_edit_that_still_has_the_footer_is_left_alone(self):
+        post = self.post(text="خبر\n\n" + "\n".join(bot.FOOTER_LINES))
+        post["edit_date"] = 1798900000
+        bot.on_channel_post(post)
+        self.assertEqual(self.sent, [])
+
     def test_other_channels_get_nothing(self):
         post = self.post()
         post["chat"]["id"] = -1009999999999
