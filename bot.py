@@ -63,6 +63,7 @@ TEMP_ACCURACY_TEST_CHAT = int(os.environ.get('SIRAJ_TEMP_ACCURACY_TEST_CHAT','0'
 _raw_open = os.environ.get('SIRAJ_TEMP_OPEN_GROUP','0').strip()
 OPEN_GROUP = int(_raw_open) if _raw_open.lstrip('-').isdigit() and _raw_open.startswith('-') else 0
 PRIVATE_NOTICE = 'للأسف هذا البوت خاص. إذا بدك اياه تواصل مع مالكه: @Oday2029'
+FOREIGN_GROUP_NOTICE = 'هذا البوت خاص'
 
 # The owner limited Siraj on 1 Jan: only his own chats get answers, scheduled posts,
 # games and reactions. Being added to any other group must change nothing, whoever added him.
@@ -84,6 +85,21 @@ def private_notice_once(uid):
     if not uid: return False
     try: return ucmd('SET', f'siraj:privatenotice:{uid}', '1', 'NX', checked=True) == 'OK'
     except Exception: return False
+def leave_foreign(chat, title=None):
+    """Owner's rule (2 Jan): whoever adds Siraj, it must not work there.
+    Say once that the bot is private, then leave. Silent in every other way."""
+    try:
+        if ucmd('SET', f'siraj:foreignnotice:{chat}', '1', 'NX', checked=True) == 'OK':
+            send_plain(chat, FOREIGN_GROUP_NOTICE)
+    except Exception as e:
+        print('foreign notice err', e)
+    try:
+        tg('leaveChat', chat_id=chat)
+    except Exception as e:
+        print('foreign leave err', e)
+    print('FOREIGN group left', chat, (title or '')[:30], flush=True)
+
+
 def temp_accuracy(chat):
     return TEMP_GROUP_LAUNCH and (not TEMP_ACCURACY_TEST_CHAT or chat == TEMP_ACCURACY_TEST_CHAT)
 def temp_reply_experience(chat):
@@ -2291,7 +2307,11 @@ def on_member(cmu):
             except Exception: pass
         return
     if c["type"] not in ("group", "supergroup"): return
-    if not _is_owner_group(c["id"]): return
+    if not _is_owner_group(c["id"]):
+        old = cmu.get("old_chat_member", {}).get("status"); new = cmu.get("new_chat_member", {}).get("status")
+        if new in ("member", "administrator") and old in ("left", "kicked", None):
+            leave_foreign(c["id"], c.get("title"))
+        return
     old = cmu.get("old_chat_member", {}).get("status"); new = cmu.get("new_chat_member", {}).get("status")
     fr = cmu.get("from", {})
     if new in ("member", "administrator") and old in ("left", "kicked", None):
@@ -2527,7 +2547,9 @@ def _on_message_with_reply_context(m):
     if OWNER_ID and m.get("from", {}).get("id") == OWNER_ID and (_st := (m.get("text") or "").strip().lower().split("@")[0].strip()) and (_st in ("/stats", "stats/") or (_st == "stats" and m["chat"]["type"] == "private")):
         return send_long(chat, stats_text())
     if m["chat"]["type"] in ("group", "supergroup"):
-        if not _is_owner_group(chat): return  # owner's rule: other groups stay completely silent
+        if not _is_owner_group(chat):  # owner's rule: other groups stay completely silent
+            leave_foreign(chat, m["chat"].get("title"))
+            return
         try: remember_all(m)
         except Exception as e: print("remember err", e)
         try: count_msg(m)
