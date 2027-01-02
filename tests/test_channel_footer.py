@@ -31,13 +31,11 @@ class ChannelFooter(unittest.TestCase):
         self.assertTrue(body.startswith("خبر جديد عن المساعدات\n\n"))
         self.assertIn("#مساعدات_ووظائف_غزة", body)
         self.assertIn("━━━━━━━━━━━━━━", body)
-        self.assertIn("قناة التلجرام", body)
         self.assertIn("للمشاركة في قناة الواتساب إضغط هنا 💬", body)
         links = {e["url"]: u16slice(body, e["offset"], e["length"]) for e in kw["entities"] if "url" in e}
         bold = [u16slice(body, e["offset"], e["length"]) for e in kw["entities"] if e["type"] == "bold"]
         self.assertEqual(bold, [body])   # the whole post, footer included
         self.assertEqual(kw.get("link_preview_options"), {"is_disabled": True})
-        self.assertEqual(links[bot.FOOTER_CHANNEL_URL], "قناة التلجرام")
         self.assertEqual(links[bot.FOOTER_WHATSAPP_URL], "للمشاركة في قناة الواتساب إضغط هنا 💬")
 
     def test_the_whole_post_is_bold(self):
@@ -49,7 +47,7 @@ class ChannelFooter(unittest.TestCase):
         bold = [e for e in kw["entities"] if e["type"] == "bold"]
         self.assertEqual(len(bold), 1)
         self.assertEqual(u16slice(body, bold[0]["offset"], bold[0]["length"]), body)
-        self.assertEqual(len(kw["entities"]), 5)  # kept italic + bold + hashtag + two links
+        self.assertEqual(len(kw["entities"]), 4)  # kept italic + bold + hashtag + link
 
     def test_caption_posts_use_edit_caption(self):
         post = {"chat": {"id": bot.FOOTER_CHANNEL_ID, "type": "channel"}, "message_id": 501,

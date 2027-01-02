@@ -2287,8 +2287,7 @@ def react_discussion_post(m):
 FOOTER_CHANNEL_ID = -1002626697787          # «مساعدات ووظائف غزة» @SA3ED_2026
 FOOTER_CHANNEL_URL = "https://t.me/SA3ED_2026"
 FOOTER_WHATSAPP_URL = "https://whatsapp.com/channel/0029Vb5OCXnJ3jut4GHMvd1r"
-FOOTER_LINES = ("━━━━━━━━━━━━━━", "#مساعدات_ووظائف_غزة",
-                "قناة التلجرام", "للمشاركة في قناة الواتساب إضغط هنا 💬")
+FOOTER_LINES = ("━━━━━━━━━━━━━━", "#مساعدات_ووظائف_غزة", "للمشاركة في قناة الواتساب إضغط هنا 💬")
 CAPTION_LIMIT = 1024
 TEXT_LIMIT = 4096
 
@@ -2302,15 +2301,13 @@ def channel_footer(base):
     Returns (plain_text, entities) with entity offsets measured over base + footer."""
     footer = "\n".join(FOOTER_LINES)
     start = _u16(base) + 2                      # the blank line between post and footer
-    tag = FOOTER_LINES[1]; tg_label = FOOTER_LINES[2]; wa_label = FOOTER_LINES[3]
+    tag = FOOTER_LINES[1]; wa_label = FOOTER_LINES[2]
     tag_off = start + _u16(FOOTER_LINES[0]) + 1
-    tg_off = tag_off + _u16(tag) + 1
-    wa_off = tg_off + _u16(tg_label) + 1
+    wa_off = tag_off + _u16(tag) + 1
     # the hashtag is a hashtag, and each of the last two lines is one link, whole line,
     # so every word in it is coloured. A bold span over all of it keeps the whole post bold.
     entities = [
         {"type": "hashtag", "offset": tag_off, "length": _u16(tag)},
-        {"type": "text_link", "offset": tg_off, "length": _u16(tg_label), "url": FOOTER_CHANNEL_URL},
         {"type": "text_link", "offset": wa_off, "length": _u16(wa_label), "url": FOOTER_WHATSAPP_URL},
     ]
     return footer, entities
@@ -2326,7 +2323,7 @@ def add_share_footer(post):
     elif caption:
         base, method, original = caption, "editMessageCaption", list(post.get("caption_entities") or [])
     if base is None: return False
-    if FOOTER_LINES[3] in base: return False
+    if FOOTER_LINES[2] in base: return False
     # Owner's rule (2 Jan): a post that already carries a link is left exactly as it is.
     if any(e.get("type") in ("text_link", "url") or (e.get("url") or "").startswith("http") for e in original):
         print("CHANNEL footer skipped, post already has a link", cid, mid, flush=True)
