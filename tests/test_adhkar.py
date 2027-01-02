@@ -20,7 +20,7 @@ class AdhkarRoute(unittest.TestCase):
     def test_library_texts_are_stored_not_generated(self):
         self.assertGreaterEqual(len(adhkar.ITEMS), 10)
         for item in adhkar.ITEMS:
-            self.assertTrue(item["source"].startswith(("أبو داود", "البخاري", "مسلم", "الترمذي", "ابن ماجه", "النسائي", "أحمد")), item["title"])
+            self.assertTrue(item["source"].startswith(("أبو داود", "البخاري", "مسلم", "الترمذي", "ابن ماجه", "النسائي", "أحمد", "حصن المسلم")), item["title"])
 
     def test_not_a_request(self):
         self.assertIsNone(adhkar.route("اليوم الجو حلو"))
