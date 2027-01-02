@@ -30,10 +30,10 @@ class ChannelFooter(unittest.TestCase):
         body = kw["text"]
         self.assertTrue(body.startswith("خبر جديد عن المساعدات\n\n"))
         self.assertIn("مساعدات ووظائف غزة", body)
-        self.assertIn("صفحة التلجرام", body)
+        self.assertIn("قناة التلجرام", body)
         self.assertIn("للمشاركة عبر واتساب اضغط هنا 💬", body)
         links = {e["url"]: u16slice(body, e["offset"], e["length"]) for e in kw["entities"]}
-        self.assertEqual(links[bot.FOOTER_CHANNEL_URL], "صفحة التلجرام")
+        self.assertEqual(links[bot.FOOTER_CHANNEL_URL], "قناة التلجرام")
         self.assertEqual(links[bot.FOOTER_WHATSAPP_URL], "للمشاركة عبر واتساب اضغط هنا 💬")
 
     def test_original_entities_are_kept(self):
