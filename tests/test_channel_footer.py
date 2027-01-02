@@ -145,12 +145,20 @@ class ChannelFooter(unittest.TestCase):
 
     def test_a_post_that_cannot_take_the_footer_does_not_use_up_its_turn(self):
         for _ in range(2):
-            photo = {"chat": {"id": bot.FOOTER_CHANNEL_ID, "type": "channel"}, "message_id": 900, "date": 1}
-            bot.on_channel_post(photo)          # caption-less photos are left alone
+            bot.on_channel_post(self.post(text="سجل من هنا https://example.org/x"))  # has a link: skipped
         self.assertNotIn("siraj:footercount:-1002626697787", self.counters)
         self.sent.clear()
         bot.on_channel_post(self.post(text="خبر"))
         self.assertTrue(any(m == "editMessageText" for m, _ in self.sent))
+
+    def test_a_bare_photo_gets_the_footer_as_its_caption(self):
+        photo = {"chat": {"id": bot.FOOTER_CHANNEL_ID, "type": "channel"}, "message_id": 901,
+                 "photo": [{"file_id": "x"}], "date": 1}
+        bot.on_channel_post(photo)
+        method, kw = self.sent[-1]
+        self.assertEqual(method, "editMessageCaption")
+        self.assertEqual(kw["caption"], "\n".join(bot.FOOTER_LINES))
+        self.assertEqual(kw["caption_entities"][0]["type"], "bold")
 
     def test_other_channels_get_nothing(self):
         post = self.post()

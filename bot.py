@@ -2300,7 +2300,7 @@ def channel_footer(base):
     """The footer to append to a post that already reads `base`.
     Returns (plain_text, entities) with entity offsets measured over base + footer."""
     footer = "\n".join(FOOTER_LINES)
-    start = _u16(base) + 2                      # the blank line between post and footer
+    start = (_u16(base) + 2) if base else 0     # the blank line between post and footer
     tag = FOOTER_LINES[1]; wa_label = FOOTER_LINES[2]
     tag_off = start + _u16(FOOTER_LINES[0]) + 1
     wa_off = tag_off + _u16(tag) + 1
@@ -2346,6 +2346,8 @@ def add_share_footer(post, respect_turn=False):
         base, method, original = text, "editMessageText", list(post.get("entities") or [])
     elif caption:
         base, method, original = caption, "editMessageCaption", list(post.get("caption_entities") or [])
+    elif any(k in post for k in ("photo", "video", "animation", "document", "audio", "voice")):
+        base, method = "", "editMessageCaption"   # a bare photo: the footer becomes its caption
     if base is None: return False
     if FOOTER_LINES[2] in base: return False
     # Owner's rule (2 Jan): a post that already carries a link is left exactly as it is.
@@ -2357,7 +2359,7 @@ def add_share_footer(post, respect_turn=False):
         return False
     if respect_turn and not _footer_turn(cid): return False
     footer, extra = channel_footer(base)
-    body = base + "\n\n" + footer
+    body = (base + "\n\n" + footer) if base else footer
     limit = TEXT_LIMIT if method == "editMessageText" else CAPTION_LIMIT
     if _u16(body) > limit:
         print("CHANNEL footer skipped, post too long", cid, mid, _u16(body), flush=True)
