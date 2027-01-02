@@ -2287,7 +2287,7 @@ def react_discussion_post(m):
 FOOTER_CHANNEL_ID = -1002626697787          # «مساعدات ووظائف غزة» @SA3ED_2026
 FOOTER_CHANNEL_URL = "https://t.me/SA3ED_2026"
 FOOTER_WHATSAPP_URL = "https://whatsapp.com/channel/0029Vb5OCXnJ3jut4GHMvd1r"
-FOOTER_LINES = ("مساعدات ووظائف غزة", "صفحة التلجرام", "للمشاركة عبر واتساب اضغط هنا")
+FOOTER_LINES = ("مساعدات ووظائف غزة", "صفحة التلجرام", "للمشاركة عبر واتساب اضغط هنا 💬")
 CAPTION_LIMIT = 1024
 TEXT_LIMIT = 4096
 
@@ -2304,6 +2304,7 @@ def channel_footer(base):
     name, tg_label, wa_label = FOOTER_LINES
     tg_off = start + _u16(name) + 1
     wa_off = tg_off + _u16(tg_label) + 1
+    # each of the two lines is one link, whole line, so every word in it is coloured
     entities = [
         {"type": "text_link", "offset": tg_off, "length": _u16(tg_label), "url": FOOTER_CHANNEL_URL},
         {"type": "text_link", "offset": wa_off, "length": _u16(wa_label), "url": FOOTER_WHATSAPP_URL},
