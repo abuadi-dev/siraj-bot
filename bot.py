@@ -2304,8 +2304,10 @@ def channel_footer(base):
     name, tg_label, wa_label = FOOTER_LINES
     tg_off = start + _u16(name) + 1
     wa_off = tg_off + _u16(tg_label) + 1
-    # each of the two lines is one link, whole line, so every word in it is coloured
+    # each of the two lines is one link, whole line, so every word in it is coloured;
+    # the name line above them is bold (a line cannot be both a link and bold in Telegram)
     entities = [
+        {"type": "bold", "offset": start, "length": _u16(name)},
         {"type": "text_link", "offset": tg_off, "length": _u16(tg_label), "url": FOOTER_CHANNEL_URL},
         {"type": "text_link", "offset": wa_off, "length": _u16(wa_label), "url": FOOTER_WHATSAPP_URL},
     ]
@@ -2339,6 +2341,9 @@ def add_share_footer(post):
     field = "text" if method == "editMessageText" else "caption"
     ents_field = "entities" if method == "editMessageText" else "caption_entities"
     kw = {"chat_id": cid, "message_id": mid, field: body, ents_field: entities + extra}
+    if method == "editMessageText":
+        # the owner does not want a link preview card under the post
+        kw["link_preview_options"] = {"is_disabled": True}
     r = tg(method, request_timeout=20, **kw)
     print("CHANNEL footer", cid, mid, "ok=" + str(bool(r.get("ok"))), flush=True)
     return bool(r.get("ok"))

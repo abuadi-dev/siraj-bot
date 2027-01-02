@@ -32,7 +32,10 @@ class ChannelFooter(unittest.TestCase):
         self.assertIn("مساعدات ووظائف غزة", body)
         self.assertIn("قناة التلجرام", body)
         self.assertIn("للمتابعة عبر واتساب اضغط هنا 💬", body)
-        links = {e["url"]: u16slice(body, e["offset"], e["length"]) for e in kw["entities"]}
+        links = {e["url"]: u16slice(body, e["offset"], e["length"]) for e in kw["entities"] if "url" in e}
+        bold = [u16slice(body, e["offset"], e["length"]) for e in kw["entities"] if e["type"] == "bold"]
+        self.assertEqual(bold, ["مساعدات ووظائف غزة"])
+        self.assertEqual(kw.get("link_preview_options"), {"is_disabled": True})
         self.assertEqual(links[bot.FOOTER_CHANNEL_URL], "قناة التلجرام")
         self.assertEqual(links[bot.FOOTER_WHATSAPP_URL], "للمتابعة عبر واتساب اضغط هنا 💬")
 
@@ -42,7 +45,7 @@ class ChannelFooter(unittest.TestCase):
         bot.add_share_footer(self.post(text=text, entities=ents))
         kw = self.sent[-1][1]
         self.assertEqual(kw["entities"][0], ents[0])
-        self.assertEqual(len(kw["entities"]), 3)
+        self.assertEqual(len(kw["entities"]), 4)
 
     def test_caption_posts_use_edit_caption(self):
         post = {"chat": {"id": bot.FOOTER_CHANNEL_ID, "type": "channel"}, "message_id": 501,
