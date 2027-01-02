@@ -2318,15 +2318,16 @@ def add_share_footer(post):
     """Append the channel footer to one post. Leaves the post alone if it already has it."""
     cid = post.get("chat", {}).get("id"); mid = post.get("message_id")
     text = post.get("text"); caption = post.get("caption")
-    base, entities, method = None, [], None
+    base, method = None, None
     if text:
-        base, entities, method = text, list(post.get("entities") or []), "editMessageText"
+        base, method = text, "editMessageText"
     elif caption:
-        base, entities, method = caption, list(post.get("caption_entities") or []), "editMessageCaption"
+        base, method = caption, "editMessageCaption"
     if base is None: return False
     if FOOTER_LINES[2] in base: return False
     # Owner's rule (2 Jan): a post that already carries a link is left exactly as it is.
-    if any(e.get("type") in ("text_link", "url") or (e.get("url") or "").startswith("http") for e in entities):
+    existing = list(post.get("entities") or []) if method == "editMessageText" else list(post.get("caption_entities") or [])
+    if any(e.get("type") in ("text_link", "url") or (e.get("url") or "").startswith("http") for e in existing):
         print("CHANNEL footer skipped, post already has a link", cid, mid, flush=True)
         return False
     if re.search(r"(?:https?://|t\.me/|www\.)", base, re.I):
@@ -2340,6 +2341,9 @@ def add_share_footer(post):
         return False
     field = "text" if method == "editMessageText" else "caption"
     ents_field = "entities" if method == "editMessageText" else "caption_entities"
+    # the owner wants the whole post bold (2 Jan); the original formatting is replaced by that,
+    # which is safe because posts carrying a link are skipped above
+    entities = [{"type": "bold", "offset": 0, "length": _u16(base)}] if base else []
     kw = {"chat_id": cid, "message_id": mid, field: body, ents_field: entities + extra}
     if method == "editMessageText":
         # the owner does not want a link preview card under the post
