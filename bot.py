@@ -2346,8 +2346,6 @@ def add_share_footer(post, respect_turn=False):
         base, method, original = text, "editMessageText", list(post.get("entities") or [])
     elif caption:
         base, method, original = caption, "editMessageCaption", list(post.get("caption_entities") or [])
-    elif any(k in post for k in ("photo", "video", "animation", "document", "audio", "voice")):
-        base, method = "", "editMessageCaption"   # a bare photo: the footer becomes its caption
     if base is None: return False
     if FOOTER_LINES[2] in base: return False
     # Owner's rule (2 Jan): a post that already carries a link is left exactly as it is.

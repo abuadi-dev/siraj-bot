@@ -151,14 +151,11 @@ class ChannelFooter(unittest.TestCase):
         bot.on_channel_post(self.post(text="خبر"))
         self.assertTrue(any(m == "editMessageText" for m, _ in self.sent))
 
-    def test_a_bare_photo_gets_the_footer_as_its_caption(self):
+    def test_a_bare_photo_is_left_alone_for_now(self):
         photo = {"chat": {"id": bot.FOOTER_CHANNEL_ID, "type": "channel"}, "message_id": 901,
                  "photo": [{"file_id": "x"}], "date": 1}
         bot.on_channel_post(photo)
-        method, kw = self.sent[-1]
-        self.assertEqual(method, "editMessageCaption")
-        self.assertEqual(kw["caption"], "\n".join(bot.FOOTER_LINES))
-        self.assertEqual(kw["caption_entities"][0]["type"], "bold")
+        self.assertEqual([m for m, _ in self.sent if m.startswith("edit")], [])
 
     def test_other_channels_get_nothing(self):
         post = self.post()
