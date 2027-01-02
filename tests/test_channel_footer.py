@@ -14,10 +14,30 @@ class ChannelFooter(unittest.TestCase):
     def setUp(self):
         self.sent = []
         self._tg = bot.tg
+        self._ucmd = bot.ucmd
+        self.store = {}
+        self.counters = {}
+
+        def fake_ucmd(*args, checked=False, **kw):
+            cmd = args[0]
+            if cmd == "INCR":
+                self.counters[args[1]] = self.counters.get(args[1], 0) + 1
+                return self.counters[args[1]]
+            if cmd == "EXISTS":
+                return 1 if args[1] in self.store else 0
+            if cmd == "HGET" and args[1] == "siraj:channels":
+                return "مساعدات ووظائف غزة"
+            if cmd == "SET":
+                self.store[args[1]] = 1
+                return "OK"
+            return None
+
+        bot.ucmd = fake_ucmd
         bot.tg = lambda method, **kw: self.sent.append((method, kw)) or {"ok": True}
 
     def tearDown(self):
         bot.tg = self._tg
+        bot.ucmd = self._ucmd
 
     def post(self, text="خبر جديد عن المساعدات", entities=None):
         return {"chat": {"id": bot.FOOTER_CHANNEL_ID, "type": "channel", "title": "مساعدات ووظائف غزة"},
@@ -93,17 +113,34 @@ class ChannelFooter(unittest.TestCase):
 
 
     def test_an_admin_edit_that_wipes_the_footer_gets_it_back(self):
-        post = self.post(text="الاحتلال ينفذ عملية نسف مباني شمال شرق مدينة غزة")
-        post["edit_date"] = 1798900000
-        bot.on_channel_post(post)
-        methods = [m for m, _ in self.sent]
-        self.assertIn("editMessageText", methods)
+        fresh = self.post(text="الاحتلال ينفذ عملية نسف مباني شمال شرق مدينة غزة")
+        bot.on_channel_post(fresh)          # a new post: this one gets the footer
+        self.sent.clear()
+        edited = self.post(text="الاحتلال ينفذ عملية نسف مباني شمال شرق مدينة غزة")
+        edited["edit_date"] = 1798900000
+        bot.on_channel_post(edited)
+        self.assertIn("editMessageText", [m for m, _ in self.sent])
+
+    def test_a_post_that_never_had_the_footer_is_not_given_one_on_edit(self):
+        edited = self.post(text="خبر بدون فوتر")
+        edited["edit_date"] = 1798900000
+        bot.on_channel_post(edited)
+        self.assertEqual(self.sent, [])
 
     def test_an_edit_that_still_has_the_footer_is_left_alone(self):
         post = self.post(text="خبر\n\n" + "\n".join(bot.FOOTER_LINES))
         post["edit_date"] = 1798900000
         bot.on_channel_post(post)
         self.assertEqual(self.sent, [])
+
+
+    def test_the_footer_goes_on_one_post_out_of_two(self):
+        for _ in range(4):
+            self.sent.clear()
+            bot.on_channel_post(self.post(text="خبر"))
+            self.assertTrue(self.sent)                      # the reaction always goes on
+            self.assertEqual(any(m == "editMessageText" for m, _ in self.sent),
+                             True if self.counters.get("siraj:footercount:-1002626697787", 0) % 2 == 1 else False)
 
     def test_other_channels_get_nothing(self):
         post = self.post()

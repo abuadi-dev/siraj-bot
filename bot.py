@@ -2313,6 +2313,29 @@ def channel_footer(base):
     return footer, entities
 
 
+FOOTER_EVERY = 2          # the owner wants the footer on one post out of every two
+
+
+def _footer_marked(cid, mid):
+    try: return ucmd('EXISTS', f'siraj:footer:{cid}:{mid}') in (1, '1')
+    except Exception: return False
+
+
+def _footer_mark(cid, mid):
+    try: ucmd('SET', f'siraj:footer:{cid}:{mid}', '1', 'EX', 60 * 60 * 24 * 30, checked=True)
+    except Exception as e: print('CHANNEL footer mark err', repr(e)[:80], flush=True)
+
+
+def _footer_turn(cid):
+    """True on the posts that should carry the footer: one out of every FOOTER_EVERY."""
+    try:
+        n = ucmd('INCR', f'siraj:footercount:{cid}')
+        n = int(n)
+    except Exception:
+        return True
+    return n % FOOTER_EVERY == 1
+
+
 def add_share_footer(post):
     """Append the channel footer to one post. Leaves the post alone if it already has it."""
     cid = post.get("chat", {}).get("id"); mid = post.get("message_id")
@@ -2359,7 +2382,7 @@ def on_channel_post(post):
     if not cid or not mid: return
     if post.get('edit_date'):
         # An admin editing the post replaces its text, footer included. Put the footer back.
-        if cid == FOOTER_CHANNEL_ID:
+        if cid == FOOTER_CHANNEL_ID and _footer_marked(cid, mid):
             try: add_share_footer(post)
             except Exception as e: print('CHANNEL footer err', repr(e)[:120], flush=True)
         return
@@ -2369,8 +2392,9 @@ def on_channel_post(post):
     emoji = _next_reaction(cid)
     r = tg('setMessageReaction', chat_id=cid, message_id=mid, reaction=[{'type': 'emoji', 'emoji': emoji}], request_timeout=10)
     print('CHANNEL reaction', cid, mid, emoji, 'ok=' + str(bool(r.get('ok'))), flush=True)
-    if cid == FOOTER_CHANNEL_ID:
-        try: add_share_footer(post)
+    if cid == FOOTER_CHANNEL_ID and _footer_turn(cid):
+        try:
+            if add_share_footer(post): _footer_mark(cid, mid)
         except Exception as e: print('CHANNEL footer err', repr(e)[:120], flush=True)
 
 def on_member(cmu):
